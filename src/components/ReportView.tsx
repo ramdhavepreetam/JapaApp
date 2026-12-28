@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { useTranslation } from 'react-i18next';
 import { ArrowLeft, Calendar, Award, Globe, Heart, Target } from 'lucide-react';
 import { storage, StorageSchema } from '../lib/storage';
 import { Box, Typography, IconButton, Paper, Container, Grid, Chip } from '@mui/material';
@@ -9,6 +10,7 @@ interface ReportViewProps {
 }
 
 export const ReportView: React.FC<ReportViewProps> = ({ onBack }) => {
+    const { t } = useTranslation();
     const [data, setData] = useState<StorageSchema>(storage.get());
     const { myPledges } = useCommunity();
 
@@ -28,7 +30,7 @@ export const ReportView: React.FC<ReportViewProps> = ({ onBack }) => {
                     <ArrowLeft size={24} />
                 </IconButton>
                 <Typography variant="h5" component="h2" color="primary.dark">
-                    Your Journey
+                    {t('report.title', 'Your Journey')}
                 </Typography>
             </Box>
 
@@ -181,7 +183,7 @@ export const ReportView: React.FC<ReportViewProps> = ({ onBack }) => {
                                     </Box>
                                     <Box sx={{ flex: 1 }}>
                                         <Typography variant="subtitle1" sx={{ fontWeight: 600 }}>
-                                            {new Date(date).toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' })}
+                                            {new Date(`${date}T00:00:00`).toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' })}
                                         </Typography>
                                         <Typography variant="body2" color="text.secondary">
                                             {day.malas} Malas Completed

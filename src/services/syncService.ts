@@ -57,20 +57,31 @@ export const syncService = {
 
         console.log(`Syncing ${queue.length} Japa entries...`);
 
+        let firstTransientError: unknown = null;
+
         // Process sequentially to be safe
         for (const entry of queue) {
+            // Skip mock-only community entries that can never exist in Firestore
+            if (entry.communityId?.startsWith('mock_')) {
+                localStore.clearJapaQueueItem(entry.id);
+                continue;
+            }
             try {
-                // We use the raw API to bypass the resilience wrapper (so we don't just mock it again)
                 await communityJapaApi.submitJapaEntry(entry.communityId, entry);
-
-                // Success: Remove from queue
                 localStore.clearJapaQueueItem(entry.id);
             } catch (e: any) {
                 console.error(`Failed to sync Japa Entry ${entry.id}`, e);
-                // If permanent error, maybe remove? 
-                // If network error, keep.
-                // Assuming "Idempotent" handling in API will catch duplicates.
+                if (e?.code === 'permission-denied' || e?.code === 'invalid-argument') {
+                    // Permanent error: drop so it doesn't poison future syncs forever
+                    localStore.clearJapaQueueItem(entry.id);
+                } else if (!firstTransientError) {
+                    firstTransientError = e;
+                }
             }
+        }
+
+        if (firstTransientError) {
+            throw firstTransientError;
         }
     },
 
@@ -80,30 +91,41 @@ export const syncService = {
 
         console.log(`Syncing ${queue.length} Chat messages...`);
 
+        let firstTransientError: unknown = null;
+
         for (const item of queue) {
+            if (item.communityId?.startsWith('mock_')) {
+                localStore.clearChatQueueItem(item.tempId);
+                continue;
+            }
             try {
-                // Reconstruct params
                 const sender = {
                     uid: item.senderId,
                     displayName: item.senderName,
                     photoURL: item.senderPhotoURL || ''
                 };
 
-                // Use Raw API
                 await communityChatApi.sendMessage(
                     item.communityId,
                     item.content,
                     sender,
-                    item.clientId, // Pass the known clientId/tempId
+                    item.clientId,
                     item.replyToId
                 );
 
-                // Success: Remove
                 localStore.clearChatQueueItem(item.tempId);
-
             } catch (e: any) {
                 console.error(`Failed to sync Chat Message ${item.tempId}`, e);
+                if (e?.code === 'permission-denied' || e?.code === 'invalid-argument') {
+                    localStore.clearChatQueueItem(item.tempId);
+                } else if (!firstTransientError) {
+                    firstTransientError = e;
+                }
             }
+        }
+
+        if (firstTransientError) {
+            throw firstTransientError;
         }
     }
 };

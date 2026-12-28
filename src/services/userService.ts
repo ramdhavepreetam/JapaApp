@@ -14,9 +14,11 @@ export interface UserProfile {
         totalMalas: number;
         totalMantras: number;
         streakDays: number;
+        longestStreak?: number;
         lastChantDate: string | null; // ISO string YYYY-MM-DD
     };
-    joinedAt: Timestamp;
+    joinedAt?: Timestamp;
+    createdAt?: Timestamp;
 }
 
 // --- Local cache helpers ---
@@ -57,6 +59,14 @@ export const userService = {
                     return newProfile;
                 } else {
                     const profile = userSnap.data() as UserProfile;
+                    // Backfill joinedAt if onUserCreated wrote createdAt without joinedAt
+                    if (!profile.joinedAt) {
+                        const fallbackJoined = profile.createdAt || Timestamp.now();
+                        try {
+                            await updateDoc(userRef, { joinedAt: fallbackJoined });
+                        } catch { /* non-fatal */ }
+                        profile.joinedAt = fallbackJoined;
+                    }
                     setCachedProfile(user.uid, profile);
                     return profile;
                 }
@@ -122,62 +132,86 @@ export const userService = {
         );
     },
 
+    // Raw Firestore stats write (used by pendingSync drain so offline failures
+    // throw instead of re-enqueueing duplicates).
+    updateUserStatsRemote: async (userId: string, malasCompleted: number = 0, countsCompleted: number = 0, rankId?: string) => {
+        if (malasCompleted <= 0 && countsCompleted <= 0) return;
+        const userRef = doc(db, 'users', userId);
+        const userSnap = await getDoc(userRef);
+
+        const resolvedCounts = countsCompleted > 0
+            ? countsCompleted
+            : Math.max(0, malasCompleted) * 108;
+        const safeMalas = Math.max(0, malasCompleted);
+        const today = getTodayDate();
+
+        if (!userSnap.exists()) {
+            const newProfileStats = {
+                totalMalas: safeMalas,
+                totalMantras: Math.max(0, resolvedCounts),
+                streakDays: 1,
+                longestStreak: 1,
+                lastChantDate: today,
+                ...(rankId ? { rank: rankId } : {}),
+            };
+            await setDoc(userRef, {
+                uid: userId,
+                joinedAt: serverTimestamp(),
+                stats: newProfileStats,
+            }, { merge: true });
+            return;
+        }
+
+        const data = userSnap.data() as UserProfile;
+        const currentStats = data.stats || {
+            totalMalas: 0, totalMantras: 0, streakDays: 0, longestStreak: 0, lastChantDate: null
+        };
+
+        const newStreak = calculateStreak(currentStats.lastChantDate, currentStats.streakDays || 0);
+        const newLongestStreak = Math.max(currentStats.longestStreak || 0, newStreak);
+
+        // Use increment() for cumulative fields — atomic, safe for concurrent updates
+        const statsUpdate: Record<string, unknown> = {
+            'stats.totalMalas': increment(safeMalas),
+            'stats.totalMantras': increment(Math.max(0, resolvedCounts)),
+            'stats.streakDays': newStreak,
+            'stats.longestStreak': newLongestStreak,
+            'stats.lastChantDate': today,
+        };
+        if (rankId) statsUpdate['stats.rank'] = rankId;
+        await updateDoc(userRef, statsUpdate);
+
+        // Update local cache with best-guess values
+        setCachedProfile(userId, {
+            ...data,
+            stats: {
+                totalMalas: (currentStats.totalMalas || 0) + safeMalas,
+                totalMantras: (currentStats.totalMantras || 0) + Math.max(0, resolvedCounts),
+                streakDays: newStreak,
+                longestStreak: newLongestStreak,
+                lastChantDate: today
+            }
+        });
+    },
+
     // Uses FieldValue.increment() for totalMalas/totalMantras to avoid race conditions
     updateUserStats: async (userId: string, malasCompleted: number = 0, countsCompleted: number = 0, rankId?: string) => {
         if (malasCompleted <= 0 && countsCompleted <= 0) return;
         return runWithFallback(
-            async () => {
-                const userRef = doc(db, 'users', userId);
-                const userSnap = await getDoc(userRef);
-                if (!userSnap.exists()) return;
-
-                const data = userSnap.data() as UserProfile;
-                const currentStats = data.stats || {
-                    totalMalas: 0, totalMantras: 0, streakDays: 0, lastChantDate: null
-                };
-
-                const resolvedCounts = countsCompleted > 0
-                    ? countsCompleted
-                    : Math.max(0, malasCompleted) * 108;
-
-                const newStreak = calculateStreak(currentStats.lastChantDate, currentStats.streakDays || 0);
-                // Use local calendar date (not UTC toISOString) so lastChantDate matches
-                // the user's clock — prevents streak from breaking for IST users after 5:30 AM.
-                const today = getTodayDate();
-
-                // Use increment() for cumulative fields — atomic, safe for concurrent updates
-                const statsUpdate: Record<string, unknown> = {
-                    'stats.totalMalas': increment(Math.max(0, malasCompleted)),
-                    'stats.totalMantras': increment(Math.max(0, resolvedCounts)),
-                    'stats.streakDays': newStreak,
-                    'stats.lastChantDate': today,
-                };
-                if (rankId) statsUpdate['stats.rank'] = rankId;
-                await updateDoc(userRef, statsUpdate);
-
-                // Update local cache with best-guess values
-                setCachedProfile(userId, {
-                    ...data,
-                    stats: {
-                        totalMalas: (currentStats.totalMalas || 0) + Math.max(0, malasCompleted),
-                        totalMantras: (currentStats.totalMantras || 0) + Math.max(0, resolvedCounts),
-                        streakDays: newStreak,
-                        lastChantDate: today
-                    }
-                });
-            },
+            () => userService.updateUserStatsRemote(userId, malasCompleted, countsCompleted, rankId),
             async () => {
                 // OFFLINE PATH: update local cache AND enqueue for Firestore sync on reconnect.
-                // IMPORTANT: runWithFallback never rejects, so the caller's .catch() is dead code
-                // when offline. We must queue here ourselves.
                 const resolvedCounts = countsCompleted > 0
                     ? countsCompleted
                     : Math.max(0, malasCompleted) * 108;
 
                 const cached = getCachedProfile(userId);
                 if (cached) {
-                    const currentStats = cached.stats;
+                    const currentStats = cached.stats || {
+                        totalMalas: 0, totalMantras: 0, streakDays: 0, longestStreak: 0, lastChantDate: null
+                    };
                     const newStreak = calculateStreak(currentStats.lastChantDate, currentStats.streakDays || 0);
+                    const newLongestStreak = Math.max(currentStats.longestStreak || 0, newStreak);
                     const today = getTodayDate();
                     setCachedProfile(userId, {
                         ...cached,
@@ -185,6 +219,7 @@ export const userService = {
                             totalMalas: (currentStats.totalMalas || 0) + Math.max(0, malasCompleted),
                             totalMantras: (currentStats.totalMantras || 0) + Math.max(0, resolvedCounts),
                             streakDays: newStreak,
+                            longestStreak: newLongestStreak,
                             lastChantDate: today
                         }
                     });
@@ -192,7 +227,7 @@ export const userService = {
 
                 // Queue so syncPending() in JapaCounter will write to Firestore on reconnect
                 storage.enqueueSync({
-                    id: `sync_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
+                    id: `sync_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
                     createdAt: new Date().toISOString(),
                     counts: Math.max(0, resolvedCounts),
                     malas: Math.max(0, malasCompleted),

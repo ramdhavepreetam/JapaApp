@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { motion } from 'framer-motion';
 import { LanguageToggle } from './LanguageToggle';
 import { FeedbackForm } from './FeedbackForm';
-import { Box, Typography, Avatar, Paper, IconButton, Button, CircularProgress } from '@mui/material';
+import { Box, Typography, Avatar, Paper, Button, CircularProgress } from '@mui/material';
 import { Settings, LogOut, Award, Flame, History, MessageSquare } from 'lucide-react';
 import { useTheme } from '@mui/material/styles';
 import { useAuth } from '../contexts/AuthContext';
@@ -31,8 +31,35 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onSelectPledge, onNavi
     const [profile, setProfile] = useState<UserProfile | null>(null);
     const [loading, setLoading] = useState(false);
     const [feedbackOpen, setFeedbackOpen] = useState(false);
-    const rank = useMemo(() => getRankForJaps(storage.get().totalCounts), [profile?.stats?.totalMalas]);
-    // pledges state is now derived from context
+    const [pledgeDetails, setPledgeDetails] = useState<Record<string, Pledge>>({});
+    const rank = useMemo(() => {
+        const effectiveCounts = Math.max(storage.get().totalCounts, profile?.stats?.totalMantras || 0);
+        return getRankForJaps(effectiveCounts);
+    }, [profile?.stats?.totalMantras]);
+
+    // Fetch real Pledge documents so cards show live global totals, participants, and mantra
+    useEffect(() => {
+        if (myPledges.length === 0) {
+            setPledgeDetails({});
+            return;
+        }
+        let cancelled = false;
+        Promise.all(
+            myPledges.map(mp =>
+                pledgeService.getPledgeById(mp.pledgeId)
+                    .then(p => (p ? [mp.pledgeId, p] as const : null))
+                    .catch(() => null)
+            )
+        ).then(entries => {
+            if (cancelled) return;
+            const map: Record<string, Pledge> = {};
+            entries.forEach(e => {
+                if (e) map[e[0]] = e[1];
+            });
+            setPledgeDetails(map);
+        });
+        return () => { cancelled = true; };
+    }, [myPledges]);
 
     useEffect(() => {
         let unsubscribe: () => void;
@@ -51,7 +78,9 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onSelectPledge, onNavi
                             setProfile(docPic.data() as UserProfile);
                         } else {
                             // OPTIMIZED: Create profile immediately without reading again
-                            userService.createProfile(user).then(p => setProfile(p));
+                            userService.createProfile(user)
+                                .then(p => setProfile(p))
+                                .catch(err => console.error('Failed to create profile', err));
                         }
                     }, (error) => {
                         console.error("Profile listener error", error);
@@ -130,12 +159,6 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onSelectPledge, onNavi
                     mb: 2
                 }}
             >
-                <Box sx={{ position: 'absolute', top: 16, right: 16 }}>
-                    <IconButton size="small" sx={{ color: 'white/70' }}>
-                        <Settings size={20} />
-                    </IconButton>
-                </Box>
-
                 <Box sx={{ position: 'relative', mb: 2 }}>
                     {rank.themeKey !== 'default' && (
                         <motion.div
@@ -169,19 +192,31 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onSelectPledge, onNavi
                     {rank.titleSanskrit} · {rank.titleEn}
                 </Typography>
                 <Typography variant="caption" sx={{ opacity: 0.8, letterSpacing: 1 }}>
-                    {t('profile.memberSince')} {profile?.joinedAt ? new Date(profile.joinedAt.seconds * 1000).toLocaleDateString(undefined, { month: 'short', year: 'numeric' }) : '...'}
+                    {t('profile.memberSince')}{' '}
+                    {(() => {
+                        const ts = profile?.joinedAt || profile?.createdAt;
+                        if (!ts) return '...';
+                        const date = typeof (ts as any).toDate === 'function'
+                            ? (ts as any).toDate()
+                            : typeof (ts as any).seconds === 'number'
+                                ? new Date((ts as any).seconds * 1000)
+                                : null;
+                        return date && !isNaN(date.getTime())
+                            ? date.toLocaleDateString(undefined, { month: 'short', year: 'numeric' })
+                            : '...';
+                    })()}
                 </Typography>
 
                 {/* Stats Row */}
                 <Box sx={{ display: 'flex', gap: 2, mt: 3, maxWidth: 400, width: '100%' }}>
                     <Box sx={{ flex: 1, bgcolor: 'rgba(255,255,255,0.1)', p: 2, borderRadius: 3, textAlign: 'center', backdropFilter: 'blur(4px)' }}>
                         <Flame size={20} className="text-gold-400" style={{ marginBottom: 4, color: '#FCD34D' }} />
-                        <Typography variant="h4" sx={{ fontWeight: 'bold' }}>{profile?.stats.streakDays || 0}</Typography>
+                        <Typography variant="h4" sx={{ fontWeight: 'bold' }}>{profile?.stats?.streakDays || 0}</Typography>
                         <Typography variant="caption" sx={{ opacity: 0.7 }}>{t('profile.dayStreak')}</Typography>
                     </Box>
                     <Box sx={{ flex: 1, bgcolor: 'rgba(255,255,255,0.1)', p: 2, borderRadius: 3, textAlign: 'center', backdropFilter: 'blur(4px)' }}>
                         <Award size={20} style={{ marginBottom: 4, color: '#FCD34D' }} />
-                        <Typography variant="h4" sx={{ fontWeight: 'bold' }}>{profile?.stats.totalMalas || 0}</Typography>
+                        <Typography variant="h4" sx={{ fontWeight: 'bold' }}>{profile?.stats?.totalMalas || 0}</Typography>
                         <Typography variant="caption" sx={{ opacity: 0.7 }}>{t('profile.totalMalas')}</Typography>
                     </Box>
                 </Box>
@@ -200,26 +235,23 @@ export const ProfileView: React.FC<ProfileViewProps> = ({ onSelectPledge, onNavi
                         </Box>
                     ) : myPledges.length > 0 ? (
                         myPledges.map(mp => {
-                            // Build a display pledge from participant doc (title + target always available)
-                            const displayPledge: Pledge = {
+                            const displayPledge: Pledge = pledgeDetails[mp.pledgeId] || {
                                 id: mp.pledgeId,
                                 title: mp.pledgeTitle,
                                 description: '',
                                 targetMalas: mp.pledgeTarget,
                                 currentMalas: mp.contributedMalas,
-                                participants: 0
+                                participants: 1
                             };
 
                             const handleLeave = async (pledge: Pledge) => {
                                 if (!user) return;
                                 try {
-                                    setLoading(true);
                                     await pledgeService.leavePledge(pledge.id, user.uid);
                                     await refresh();
-                                    setLoading(false);
                                 } catch (e) {
                                     console.error(e);
-                                    setLoading(false);
+                                    alert('Could not leave pledge. Please try again.');
                                 }
                             };
 

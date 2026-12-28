@@ -37,8 +37,9 @@ export const CommunityCreatePage: React.FC<CommunityCreatePageProps> = ({ onBack
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!user) return;
-        if (!formData.name.trim()) return;
+        if (loading || !user) return;
+        const trimmedName = formData.name.trim();
+        if (!trimmedName) return;
 
         setLoading(true);
         try {
@@ -49,8 +50,8 @@ export const CommunityCreatePage: React.FC<CommunityCreatePageProps> = ({ onBack
             };
 
             const id = await communityService.createCommunity({
-                name: formData.name,
-                description: formData.description,
+                name: trimmedName,
+                description: formData.description.trim(),
                 isPrivate: formData.isPrivate,
                 requiresApproval: formData.requiresApproval,
                 creator,
@@ -144,7 +145,7 @@ export const CommunityCreatePage: React.FC<CommunityCreatePageProps> = ({ onBack
                             variant="contained"
                             size="large"
                             fullWidth
-                            disabled={loading || !formData.name}
+                            disabled={loading || !formData.name.trim()}
                             sx={{ mt: 2, borderRadius: 8, height: 48 }}
                         >
                             {loading ? <Loader2 className="animate-spin" /> : "Create Community"}

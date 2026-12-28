@@ -106,10 +106,10 @@ describe('communityJapaService', () => {
 
             await communityJapaApi.submitJapaEntry('c1', entry);
 
-            // The entry itself is always written.
+            // The entry itself is always written with both uid and userId for Firestore rules.
             expect(transactionSet).toHaveBeenCalledWith(
                 expect.anything(),
-                expect.objectContaining({ malas: 2, mantras: 216 })
+                expect.objectContaining({ uid: 'new-user', userId: 'new-user', malas: 2, mantras: 216 })
             );
             // New user: set+merge with a fresh streak of 1, not transaction.update (would NOT_FOUND).
             expect(transactionSet).toHaveBeenCalledWith(

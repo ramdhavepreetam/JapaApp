@@ -13,38 +13,52 @@ interface NotificationsPageProps {
     onRead?: () => void;
 }
 
-export const NotificationsPage: React.FC<NotificationsPageProps> = ({ onBack, onRead }) => {
+export const NotificationsPage: React.FC<NotificationsPageProps> = ({ onBack, onNavigate, onRead }) => {
     const { user } = useAuth();
     const [notifications, setNotifications] = useState<Notification[]>([]);
     const [loading, setLoading] = useState(true);
 
     useEffect(() => {
+        let cancelled = false;
         const load = async () => {
-            if (!user) return;
+            if (!user) {
+                setNotifications([]);
+                setLoading(false);
+                return;
+            }
+            setLoading(true);
             try {
                 const myComms = await communityService.getMyCommunities(user.uid);
                 const commIds = myComms.map(c => c.communityId);
-                const items = await notificationService.listAnnouncements(commIds);
-                setNotifications(items);
+                const items = await notificationService.listAnnouncements(commIds, 20, user.uid);
+                if (!cancelled) setNotifications(items);
             } catch (e) {
                 console.error("Failed to load announcements", e);
             } finally {
-                setLoading(false);
+                if (!cancelled) setLoading(false);
             }
         };
         load();
+        return () => { cancelled = true; };
     }, [user]);
 
     const handleClick = async (notification: Notification) => {
         if (!user) return;
         if (!notification.read) {
-            setNotifications(prev => prev.map(n => n.id === notification.id ? { ...n, read: true } : n));
             if (notification.type === 'announcement' && notification.data?.communityId) {
-                await notificationService.markAnnouncementsRead(notification.data.communityId, user.uid);
+                const cid = notification.data.communityId;
+                setNotifications(prev =>
+                    prev.map(n => n.data?.communityId === cid ? { ...n, read: true } : n)
+                );
+                await notificationService.markAnnouncementsRead(cid, user.uid);
             } else {
+                setNotifications(prev => prev.map(n => n.id === notification.id ? { ...n, read: true } : n));
                 await notificationService.markRead(user.uid, notification.id);
             }
             onRead?.();
+        }
+        if (notification.data?.communityId) {
+            onNavigate('community-home', notification.data.communityId);
         }
     };
 

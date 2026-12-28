@@ -29,6 +29,8 @@ export const AdminMantrasTab: React.FC = () => {
         try {
             const list = await mantraService.getMantras();
             setMantras(list);
+        } catch (e: any) {
+            setError(e?.message || 'Failed to load mantras.');
         } finally {
             setLoading(false);
         }
@@ -37,14 +39,29 @@ export const AdminMantrasTab: React.FC = () => {
     useEffect(() => { load(); }, []);
 
     const handleAdd = async () => {
-        if (!form.name.trim() || !form.audioUrl.trim()) {
+        if (!user) {
+            setError('You must be signed in.');
+            return;
+        }
+        const trimmedName = form.name.trim();
+        const trimmedUrl = form.audioUrl.trim();
+        if (!trimmedName || !trimmedUrl) {
             setError('Name and Audio URL are required.');
+            return;
+        }
+        if (!/^https:\/\/.+/i.test(trimmedUrl)) {
+            setError('Audio URL must start with https://');
             return;
         }
         setSaving(true);
         setError(null);
         try {
-            await mantraService.addMantra({ ...form, position: Number(form.position) }, user!.uid);
+            await mantraService.addMantra({
+                ...form,
+                name: trimmedName,
+                audioUrl: trimmedUrl,
+                position: Number(form.position)
+            }, user.uid);
             setSuccess('Mantra added successfully.');
             setForm(emptyForm);
             setShowForm(false);
@@ -184,9 +201,11 @@ export const AdminMantrasTab: React.FC = () => {
                                         }
                                     </TableCell>
                                     <TableCell align="right">
-                                        <IconButton size="small" color="error" onClick={() => handleDelete(m.id, m.name)}>
-                                            <Trash2 size={14} />
-                                        </IconButton>
+                                        {!m.id.startsWith('fallback_') && (
+                                            <IconButton size="small" color="error" onClick={() => handleDelete(m.id, m.name)}>
+                                                <Trash2 size={14} />
+                                            </IconButton>
+                                        )}
                                     </TableCell>
                                 </TableRow>
                             ))}

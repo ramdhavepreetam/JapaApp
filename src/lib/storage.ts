@@ -40,7 +40,7 @@ export const getTodayDate = (): string => {
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 };
 
-const INITIAL_STATE: StorageSchema = {
+const createInitialState = (): StorageSchema => ({
     history: {},
     currentCount: 0,
     currentMala: 0,
@@ -54,27 +54,29 @@ const INITIAL_STATE: StorageSchema = {
         malas: 0,
     },
     pendingSync: [],
-};
+});
 
 export const storage = {
     get: (): StorageSchema => {
         try {
             const data = localStorage.getItem(STORAGE_KEY);
-            if (!data) return INITIAL_STATE;
+            if (!data) return createInitialState();
             const parsed = JSON.parse(data);
+            const initial = createInitialState();
             return {
-                ...INITIAL_STATE,
+                ...initial,
                 ...parsed,
+                history: parsed.history && typeof parsed.history === 'object' ? { ...parsed.history } : {},
                 session: (() => {
-                    const s: any = { ...INITIAL_STATE.session, ...(parsed.session || {}) };
+                    const s: any = { ...initial.session, ...(parsed.session || {}) };
                     delete s.paused;
                     return s as SessionState;
                 })(),
-                pendingSync: Array.isArray(parsed.pendingSync) ? parsed.pendingSync : []
+                pendingSync: Array.isArray(parsed.pendingSync) ? [...parsed.pendingSync] : []
             };
         } catch (e) {
             console.error('Failed to parse storage', e);
-            return INITIAL_STATE;
+            return createInitialState();
         }
     },
 
@@ -126,6 +128,8 @@ export const storage = {
         const today = getTodayDate();
         data.currentCount = 0;
         data.currentMala = 0;
+        data.session.counts = 0;
+        data.session.malas = 0;
         if (data.history[today]) {
             data.history[today].counts = 0;
             data.history[today].malas = 0;
@@ -146,6 +150,7 @@ export const storage = {
 
     resetSession: () => {
         const data = storage.get();
+        data.currentCount = 0;
         data.session = {
             active: false,
             startedAt: null,

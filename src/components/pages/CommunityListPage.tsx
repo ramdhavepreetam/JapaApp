@@ -44,8 +44,9 @@ export const CommunityListPage: React.FC<CommunityListPageProps> = ({ onNavigate
     const [discoverCommunities, setDiscoverCommunities] = useState<Community[]>([]);
     const [loading, setLoading] = useState(true);
 
-    // Load data
+    // Load user communities and initial discovery list on mount / user change
     useEffect(() => {
+        let cancelled = false;
         const load = async () => {
             setLoading(true);
             try {
@@ -54,58 +55,72 @@ export const CommunityListPage: React.FC<CommunityListPageProps> = ({ onNavigate
                     const details = await Promise.all(
                         members.map(m => communityService.getCommunity(m.communityId))
                     );
+                    if (cancelled) return;
                     setMyCommunities(details.filter(c => c !== null) as Community[]);
 
                     // Check for unread announcements
                     const newUnreadMap: Record<string, boolean> = {};
                     await Promise.all(members.map(async (m) => {
                         const latestTime = await notificationService.getLatestAnnouncementTime(m.communityId);
-                        if (latestTime) {
-                            // If lastRead is null/undefined, effectively unread if announcement exists
-                            const lastRead = m.lastReadAnnouncementsAt; // Type updated in communityService
-                            if (!lastRead || latestTime.toMillis() > lastRead.toMillis()) {
+                        if (latestTime && typeof latestTime.toMillis === 'function') {
+                            const lastRead = m.lastReadAnnouncementsAt;
+                            const lastReadMs = typeof lastRead?.toMillis === 'function'
+                                ? lastRead.toMillis()
+                                : (typeof (lastRead as any)?.seconds === 'number' ? (lastRead as any).seconds * 1000 : 0);
+                            if (!lastRead || latestTime.toMillis() > lastReadMs) {
                                 newUnreadMap[m.communityId] = true;
                             }
                         }
                     }));
-                    setUnreadMap(newUnreadMap);
+                    if (!cancelled) setUnreadMap(newUnreadMap);
+                } else {
+                    setMyCommunities([]);
+                    setUnreadMap({});
                 }
 
-                // Initial Discovery (No search)
-                if (!search) {
-                    const result = await communityService.discoverCommunities(20);
-                    setDiscoverCommunities(result.communities);
-                }
+                const result = await communityService.discoverCommunities(20);
+                if (!cancelled) setDiscoverCommunities(result.communities);
             } catch (e) {
                 console.error("Failed to load communities", e);
             } finally {
-                setLoading(false);
+                if (!cancelled) setLoading(false);
             }
         };
         load();
-    }, [user, search === '']); // Reload when search cleared
+        return () => { cancelled = true; };
+    }, [user]);
 
-    // Debounced Search Effect
+    // Debounced Search Effect (with cancellation guard)
     useEffect(() => {
+        const trimmed = search.trim();
+        let cancelled = false;
+
+        if (!trimmed) {
+            communityService.discoverCommunities(20)
+                .then(result => {
+                    if (!cancelled) setDiscoverCommunities(result.communities);
+                })
+                .catch(e => console.error("Discover reload failed", e));
+            return () => { cancelled = true; };
+        }
+
         const timer = setTimeout(async () => {
-            if (search.trim().length > 0) {
-                setLoading(true);
-                try {
-                    // Switch to Discover tab if searching
-                    if (tab === 0) setTab(1);
-
-                    const results = await communityService.searchCommunities(search);
-                    setDiscoverCommunities(results);
-                } catch (e) {
-                    console.error("Search failed", e);
-                } finally {
-                    setLoading(false);
-                }
+            if (tab === 1) setLoading(true);
+            try {
+                const results = await communityService.searchCommunities(trimmed);
+                if (!cancelled) setDiscoverCommunities(results);
+            } catch (e) {
+                console.error("Search failed", e);
+            } finally {
+                if (!cancelled) setLoading(false);
             }
-        }, 500);
+        }, 400);
 
-        return () => clearTimeout(timer);
-    }, [search]);
+        return () => {
+            cancelled = true;
+            clearTimeout(timer);
+        };
+    }, [search, tab]);
 
     const handleCreate = () => {
         onNavigate('community-create');
@@ -163,7 +178,7 @@ export const CommunityListPage: React.FC<CommunityListPageProps> = ({ onNavigate
                     size="small"
                     startIcon={<Ticket size={16} />}
                     onClick={() => setInviteDialogOpen(true)}
-                    sx={{ position: 'absolute', right: 16, top: 16 }}
+                    sx={{ position: 'absolute', right: 68, top: 16 }}
                 >
                     {t('communities.haveCode')}
                 </Button>
@@ -212,7 +227,7 @@ export const CommunityListPage: React.FC<CommunityListPageProps> = ({ onNavigate
                                         key={community.id}
                                         community={community}
                                         onClick={() => onNavigate('community-home', community.id)}
-                                        isJoined={tab === 0}
+                                        isJoined={tab === 0 || myCommunities.some(m => m.id === community.id)}
                                         hasUnread={unreadMap[community.id] || false}
                                     />
                                 ))}

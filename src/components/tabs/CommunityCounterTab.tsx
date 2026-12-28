@@ -20,34 +20,65 @@ export const CommunityCounterTab: React.FC<CommunityCounterTabProps> = ({ commun
     // Track the last optimistic bump so the community.totalMalas sync effect doesn't
     // race-overwrite it when the parent re-renders before Firestore has caught up.
     const pendingMalas = useRef(0);
+    const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const mountedRef = useRef(true);
     const [myContribution, setMyContribution] = useState<number>(0);
     const [reactions, setReactions] = useState<Record<string, JapaReactions>>({});
     const [reactionLoading, setReactionLoading] = useState<string | null>(null);
 
+    useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+            if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+        };
+    }, []);
+
+    const latestTotalMalasRef = useRef(community.totalMalas);
+    latestTotalMalasRef.current = community.totalMalas;
+
+    // Reset local totals cleanly when switching communities
+    useEffect(() => {
+        pendingMalas.current = 0;
+        setLocalTotalMalas(latestTotalMalasRef.current);
+        setRecentEntries([]);
+        setReactions({});
+    }, [community.id]);
+
     const refreshFeed = () => {
         communityJapaService.getRecentEntries(community.id).then(entries => {
-            // Replace optimistic placeholders with real entries, keeping any not-yet-confirmed ones
+            if (!mountedRef.current) return;
+            // Clear optimistic placeholders once fresh entries are loaded from Firestore
+            // (keep only very recent < 3s offline placeholders if not yet reflected)
+            const now = Date.now();
             setRecentEntries(prev => {
-                const realIds = new Set(entries.map(e => e.id));
-                const stillPending = prev.filter(e => e.id.startsWith('optimistic_') && !realIds.has(e.id));
-                return [...stillPending, ...entries];
+                const stillFreshOffline = !navigator.onLine
+                    ? prev.filter(e => e.id.startsWith('optimistic_') && now - ((e as any).queuedAt || 0) < 60000)
+                    : [];
+                return [...stillFreshOffline, ...entries];
             });
             const ids = entries.map(e => e.id);
             if (ids.length > 0) {
-                japaReactionService.getBatchReactions(community.id, ids).then(setReactions);
+                japaReactionService.getBatchReactions(community.id, ids)
+                    .then(res => { if (mountedRef.current) setReactions(res); })
+                    .catch(err => console.warn('Failed to load reactions', err));
             }
-        });
+        }).catch(err => console.warn('Failed to refresh japa feed', err));
     };
 
     const handleReaction = async (entryId: string, type: ReactionType) => {
-        if (!user) return;
+        if (!user || reactionLoading) return;
         const key = entryId + type;
         setReactionLoading(key);
         try {
             const updated = await japaReactionService.toggleReaction(community.id, entryId, user.uid, type);
-            setReactions(prev => ({ ...prev, [entryId]: updated }));
+            if (mountedRef.current) {
+                setReactions(prev => ({ ...prev, [entryId]: updated }));
+            }
+        } catch (err) {
+            console.error('Failed to toggle reaction', err);
         } finally {
-            setReactionLoading(null);
+            if (mountedRef.current) setReactionLoading(null);
         }
     };
 
@@ -56,10 +87,10 @@ export const CommunityCounterTab: React.FC<CommunityCounterTabProps> = ({ commun
         if (user) {
             import('../../services/communityService').then(({ communityService }) => {
                 communityService.getCommunityMember(community.id, user.uid).then(member => {
-                    if (member) {
+                    if (mountedRef.current && member) {
                         setMyContribution(member.totalMalas || 0);
                     }
-                });
+                }).catch(() => {});
             });
         }
     };
@@ -73,13 +104,9 @@ export const CommunityCounterTab: React.FC<CommunityCounterTabProps> = ({ commun
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [community.id, user]);
 
-    // Sync localTotalMalas when parent re-renders with Firestore data — but only if
-    // it's strictly higher than our optimistic value to avoid snapping backwards.
+    // Sync localTotalMalas when parent re-renders with fresh Firestore data
     useEffect(() => {
-        setLocalTotalMalas(prev => {
-            const firestoreVal = community.totalMalas + pendingMalas.current;
-            return firestoreVal > prev ? firestoreVal : prev;
-        });
+        setLocalTotalMalas(prev => Math.max(prev, community.totalMalas));
     }, [community.totalMalas]);
 
     const handleSaved = (malas: number, mantras: number) => {
@@ -104,20 +131,20 @@ export const CommunityCounterTab: React.FC<CommunityCounterTabProps> = ({ commun
             setRecentEntries(prev => [optimisticEntry as any, ...prev]);
         }
 
-        // 3. Re-fetch real data after Firestore transaction has had time to commit.
-        //    Only refresh community total from network when online — offline the
-        //    localStore cache already reflects the optimistic update via queueJapaEntry.
-        setTimeout(() => {
+        // 3. Re-fetch real data after Firestore transaction has committed
+        if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = setTimeout(() => {
+            if (!mountedRef.current) return;
             refreshFeed();
             fetchMyContribution();
             if (community.id && navigator.onLine) {
                 import('../../services/communityService').then(({ communityService }) => {
                     communityService.getCommunity(community.id).then(c => {
-                        if (c) {
-                            setLocalTotalMalas(prev => Math.max(prev, c.totalMalas));
+                        if (mountedRef.current && c) {
                             pendingMalas.current = 0;
+                            setLocalTotalMalas(c.totalMalas);
                         }
-                    });
+                    }).catch(() => {});
                 });
             }
             onCommunityUpdated?.();
@@ -206,22 +233,23 @@ export const CommunityCounterTab: React.FC<CommunityCounterTabProps> = ({ commun
                                             <Typography variant="caption" color="text.secondary" sx={{ mr: 0.5 }}>
                                                 {timeAgo}
                                             </Typography>
-                                            {!isMe && (['pranams', 'heart', 'sparkle'] as ReactionType[]).map(rType => {
+                                            {(['pranams', 'heart', 'sparkle'] as ReactionType[]).map(rType => {
                                                 const count = entryReactions?.[rType] || 0;
+                                                if (isMe && count === 0) return null;
                                                 const active = myReaction === rType;
-                                                const busy = reactionLoading === entry.id + rType;
+                                                const busy = reactionLoading !== null;
                                                 return (
                                                     <IconButton
                                                         key={rType}
                                                         size="small"
-                                                        onClick={() => handleReaction(entry.id, rType)}
-                                                        disabled={busy}
+                                                        onClick={() => !isMe && !entry.id.startsWith('optimistic_') && handleReaction(entry.id, rType)}
+                                                        disabled={isMe || busy || entry.id.startsWith('optimistic_')}
                                                         sx={{
                                                             px: 0.75, py: 0.25, borderRadius: 2,
                                                             fontSize: '0.75rem', lineHeight: 1,
                                                             bgcolor: active ? 'primary.light' : 'action.hover',
                                                             color: active ? 'primary.dark' : 'text.secondary',
-                                                            '&:hover': { bgcolor: 'primary.light' },
+                                                            '&:hover': { bgcolor: isMe ? 'action.hover' : 'primary.light' },
                                                             minWidth: 'auto', gap: 0.25
                                                         }}
                                                     >

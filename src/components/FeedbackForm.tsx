@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Box, Button, Dialog, DialogContent, DialogTitle,
@@ -22,6 +22,13 @@ export const FeedbackForm: React.FC<FeedbackFormProps> = ({ open, onClose }) => 
   const [loading, setLoading] = useState(false);
   const [success, setSuccess] = useState(false);
   const [error, setError] = useState('');
+  const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+    };
+  }, []);
 
   const handleSubmit = async () => {
     if (!message.trim() || !user) return;
@@ -31,8 +38,10 @@ export const FeedbackForm: React.FC<FeedbackFormProps> = ({ open, onClose }) => 
       await feedbackService.submit(category, message);
       setSuccess(true);
       setMessage('');
-      setTimeout(() => {
+      if (closeTimerRef.current) clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = setTimeout(() => {
         setSuccess(false);
+        closeTimerRef.current = null;
         onClose();
       }, 2000);
     } catch {
@@ -44,6 +53,10 @@ export const FeedbackForm: React.FC<FeedbackFormProps> = ({ open, onClose }) => 
 
   const handleClose = () => {
     if (!loading) {
+      if (closeTimerRef.current) {
+        clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
       setMessage('');
       setError('');
       setSuccess(false);

@@ -1,6 +1,6 @@
 export type AuthState = 'loading' | 'authenticated' | 'unauthenticated';
 
-export type UserRole = 'user' | 'community_admin' | 'superadmin';
+export type UserRole = 'user' | 'community_admin' | 'admin' | 'superadmin';
 
 export interface AuthUser {
   uid: string;

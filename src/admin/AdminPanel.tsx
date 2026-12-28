@@ -20,6 +20,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
   const { authUser } = useAuth();
   const [activeTab, setActiveTab] = useState<number>(0);
   const [isOnline, setIsOnline] = useState<boolean>(navigator.onLine);
+  const isAuthorized = authUser?.role === 'superadmin' || authUser?.role === 'admin';
 
   useEffect(() => {
     const handleOnline = () => setIsOnline(true);
@@ -33,6 +34,22 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
       window.removeEventListener('offline', handleOffline);
     };
   }, []);
+
+  if (!isAuthorized) {
+    return (
+      <Box sx={{ p: 4, height: '100%', display: 'flex', flexDirection: 'column' }}>
+        <Box sx={{ display: 'flex', alignItems: 'center', mb: 3 }}>
+          <IconButton onClick={onBack} sx={{ mr: 2 }}>
+            <ArrowLeft />
+          </IconButton>
+          <Typography variant="h5" fontWeight="bold">Admin Panel</Typography>
+        </Box>
+        <Alert severity="error" variant="filled">
+          You do not have permission to access the Admin Panel.
+        </Alert>
+      </Box>
+    );
+  }
 
   if (!isOnline) {
     return (
@@ -77,11 +94,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({ onBack }) => {
       </Paper>
 
       {/* Tabs */}
-      <Box sx={{ borderBottom: 1, borderColor: 'divider', bgcolor: 'white' }}>
-        <Tabs 
-          value={activeTab} 
+      <Box sx={{ borderBottom: 1, borderColor: 'divider', bgcolor: 'background.paper' }}>
+        <Tabs
+          value={activeTab}
           onChange={(_, newVal) => setActiveTab(newVal)}
-          variant="fullWidth"
+          variant="scrollable"
+          scrollButtons="auto"
+          allowScrollButtonsMobile
           indicatorColor="primary"
           textColor="primary"
         >

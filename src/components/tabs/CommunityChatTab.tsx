@@ -18,25 +18,32 @@ interface CommunityChatTabProps {
 export const CommunityChatTab: React.FC<CommunityChatTabProps> = ({ communityId, currentUserRole }) => {
     const { t } = useTranslation();
     const { user } = useAuth();
-    const [messages, setMessages] = useState<ChatMessage[]>([]);
+    const [liveMessages, setLiveMessages] = useState<ChatMessage[]>([]);
+    const [olderMessages, setOlderMessages] = useState<ChatMessage[]>([]);
     const [inputText, setInputText] = useState('');
     const [sending, setSending] = useState(false);
     const messagesEndRef = useRef<HTMLDivElement>(null);
     const [loadingMore, setLoadingMore] = useState(false);
     const [hasMore, setHasMore] = useState(true);
     const lastSentRef = useRef<number>(0);
+    const prevNewestIdRef = useRef<string | null>(null);
     const MAX_CHARS = 500;
     const RATE_LIMIT_MS = 3000;
 
+    // Combine older paginated messages + live window without duplicates
+    const liveIds = new Set(liveMessages.map(m => m.id));
+    const messages = [
+        ...olderMessages.filter(m => !liveIds.has(m.id)),
+        ...liveMessages
+    ];
+
     // Initial Subscribe (Last 50)
     useEffect(() => {
-        // Assume messages are returned newest first (desc), so we reverse for display
+        setOlderMessages([]);
+        setHasMore(true);
+        prevNewestIdRef.current = null;
         const unsub = communityChatService.subscribeToChat(communityId, 50, (newMessages) => {
-            // newMessages typically come in desc order (newest at index 0) from the service queries
-            // We want to display oldest at top.
-            // If service returns strict firestore query order (desc), then [Newest, ..., Oldest]
-            // We need to reverse it to [Oldest, ..., Newest] for chat UI.
-            setMessages(newMessages.reverse()); // Careful: reversing mutates if not copied, but newMessages is usually fresh array
+            setLiveMessages([...newMessages].reverse());
         });
         return () => unsub();
     }, [communityId]);
@@ -45,25 +52,30 @@ export const CommunityChatTab: React.FC<CommunityChatTabProps> = ({ communityId,
         messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     };
 
+    // Only auto-scroll when a newer message arrives at the bottom (not when loading older pages)
+    const newestId = liveMessages.length > 0 ? liveMessages[liveMessages.length - 1].id : null;
     useEffect(() => {
-        scrollToBottom();
-    }, [messages.length]); // Scroll on new messages (basic logic, might need refinement to not scroll on load old)
+        if (newestId && newestId !== prevNewestIdRef.current) {
+            prevNewestIdRef.current = newestId;
+            scrollToBottom();
+        }
+    }, [newestId]);
 
     const handleSend = async () => {
         if (!inputText.trim() || !user) return;
         if (inputText.length > MAX_CHARS) return;
         const now = Date.now();
         if (now - lastSentRef.current < RATE_LIMIT_MS) return;
-        lastSentRef.current = now;
         setSending(true);
         try {
-            const clientId = `client_${Date.now()}`;
+            const clientId = `client_${user.uid}_${Date.now()}`;
             await communityChatService.sendMessage(
                 communityId,
                 inputText,
                 { uid: user.uid, displayName: user.displayName || 'User', photoURL: user.photoURL || '' },
                 clientId
             );
+            lastSentRef.current = Date.now();
             setInputText('');
         } catch (e) {
             console.error("Failed to send", e);
@@ -75,18 +87,17 @@ export const CommunityChatTab: React.FC<CommunityChatTabProps> = ({ communityId,
     const handleLoadMore = async () => {
         if (messages.length === 0 || loadingMore) return;
         setLoadingMore(true);
-        // oldest message is messages[0] because we reversed them
         const oldestMsg = messages[0];
 
         try {
             const res = await communityChatService.loadMoreMessages(communityId, oldestMsg.id, 20);
             if (res.messages.length > 0) {
-                // Determine hasMore
                 if (res.messages.length < 20) setHasMore(false);
-
-                // Prepend older messages (returned desc, so reverse them to be [Older...Newer])
-                const olderMessages = res.messages.reverse();
-                setMessages(prev => [...olderMessages, ...prev]);
+                const fetchedOlder = [...res.messages].reverse();
+                setOlderMessages(prev => {
+                    const existing = new Set(prev.map(m => m.id));
+                    return [...fetchedOlder.filter(m => !existing.has(m.id)), ...prev];
+                });
             } else {
                 setHasMore(false);
             }
@@ -100,7 +111,11 @@ export const CommunityChatTab: React.FC<CommunityChatTabProps> = ({ communityId,
     const handleDelete = async (msgId: string) => {
         if (!user) return;
         if (confirm(t('chat.deleteConfirm'))) {
-            await communityChatService.softDeleteMessage(communityId, msgId, user.uid);
+            try {
+                await communityChatService.softDeleteMessage(communityId, msgId, user.uid);
+            } catch (e) {
+                console.error("Failed to delete message", e);
+            }
         }
     };
 
@@ -142,8 +157,8 @@ export const CommunityChatTab: React.FC<CommunityChatTabProps> = ({ communityId,
                                 elevation={1}
                                 sx={{
                                     p: 1.5,
-                                    bgcolor: isMe ? 'primary.main' : 'white',
-                                    color: isMe ? 'white' : 'text.primary',
+                                    bgcolor: isMe ? 'primary.main' : 'background.paper',
+                                    color: isMe ? 'primary.contrastText' : 'text.primary',
                                     borderRadius: 2,
                                     borderTopRightRadius: isMe ? 0 : 2,
                                     borderTopLeftRadius: !isMe ? 0 : 2,
@@ -152,7 +167,11 @@ export const CommunityChatTab: React.FC<CommunityChatTabProps> = ({ communityId,
                             >
                                 <Typography variant="body2">{msg.isDeleted ? <i>{t('chat.deleted')}</i> : msg.content}</Typography>
                                 <Typography variant="caption" sx={{ display: 'block', textAlign: 'right', mt: 0.5, opacity: 0.7, fontSize: '0.65rem' }}>
-                                    {msg.createdAt?.toDate ? format(msg.createdAt.toDate(), 'HH:mm') : 'Pending'}
+                                    {typeof msg.createdAt?.toDate === 'function'
+                                        ? format(msg.createdAt.toDate(), 'HH:mm')
+                                        : typeof (msg.createdAt as any)?.seconds === 'number'
+                                            ? format(new Date((msg.createdAt as any).seconds * 1000), 'HH:mm')
+                                            : 'Pending'}
                                 </Typography>
 
                                 {(isMe || isAdmin) && !msg.isDeleted && (

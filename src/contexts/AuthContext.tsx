@@ -4,7 +4,7 @@ import {
     signInWithPopup,
     signOut, onAuthStateChanged
 } from 'firebase/auth';
-import { doc, getDoc } from 'firebase/firestore';
+import { doc, onSnapshot } from 'firebase/firestore';
 import { auth, db } from '../lib/firebase';
 import { AuthUser } from '../types/auth';
 
@@ -19,6 +19,12 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
 
+const normalizePlan = (plan: unknown): 'free' | 'pro' | 'community' => {
+    if (typeof plan !== 'string') return 'free';
+    const lower = plan.toLowerCase();
+    if (lower === 'pro' || lower === 'community') return lower;
+    return 'free';
+};
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
     const [user, setUser] = useState<User | null>(null);
@@ -26,48 +32,66 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const [loading, setLoading] = useState(true);
 
     useEffect(() => {
-        const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
+        let unsubscribeProfile: (() => void) | null = null;
+
+        const unsubscribeAuth = onAuthStateChanged(auth, (currentUser) => {
+            if (unsubscribeProfile) {
+                unsubscribeProfile();
+                unsubscribeProfile = null;
+            }
+
             setUser(currentUser);
             if (currentUser) {
-                // Set baseline authUser immediately so UI never flashes "Sign in"
-                // while waiting for the Firestore fetch (or if it fails).
-                const baseAuthUser = {
+                const baseAuthUser: AuthUser = {
                     uid: currentUser.uid,
                     displayName: currentUser.displayName,
                     email: currentUser.email,
                     photoURL: currentUser.photoURL,
                     isAnonymous: currentUser.isAnonymous,
-                    role: 'user' as const,
-                    status: 'active' as const,
-                    plan: 'free' as const,
+                    role: 'user',
+                    status: 'active',
+                    plan: 'free',
                 };
                 setAuthUser(baseAuthUser);
 
-                try {
-                    const userDoc = await getDoc(doc(db, 'users', currentUser.uid));
-                    if (userDoc.exists()) {
-                        const data = userDoc.data();
-                        setAuthUser({
-                            ...baseAuthUser,
-                            displayName: data.displayName || currentUser.displayName,
-                            email: data.email || currentUser.email,
-                            photoURL: data.photoURL || currentUser.photoURL,
-                            role: data.role || 'user',
-                            status: data.status || 'active',
-                            plan: data.plan || 'free',
-                        });
-                    }
-                } catch (error) {
-                    console.error('Failed to fetch user document — using Firebase user data', error);
-                    // baseAuthUser already set above, user stays logged in
+                // Skip user doc subscription for anonymous guest sessions (QR pledge visitors)
+                if (currentUser.isAnonymous) {
+                    setLoading(false);
+                    return;
                 }
+
+                unsubscribeProfile = onSnapshot(
+                    doc(db, 'users', currentUser.uid),
+                    (userDoc) => {
+                        if (userDoc.exists()) {
+                            const data = userDoc.data();
+                            setAuthUser({
+                                ...baseAuthUser,
+                                displayName: data.displayName || currentUser.displayName,
+                                email: data.email || currentUser.email,
+                                photoURL: data.photoURL || currentUser.photoURL,
+                                role: data.role || 'user',
+                                status: data.status || 'active',
+                                plan: normalizePlan(data.plan),
+                            });
+                        }
+                        setLoading(false);
+                    },
+                    (error) => {
+                        console.error('Failed to subscribe to user document — using Firebase user data', error);
+                        setLoading(false);
+                    }
+                );
             } else {
                 setAuthUser(null);
+                setLoading(false);
             }
-            setLoading(false);
         });
 
-        return () => unsubscribe();
+        return () => {
+            unsubscribeAuth();
+            if (unsubscribeProfile) unsubscribeProfile();
+        };
     }, []);
 
     const signInWithGoogle = async () => {
@@ -99,6 +123,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     );
 };
 
+// eslint-disable-next-line react-refresh/only-export-components
 export const useAuth = () => {
     const context = useContext(AuthContext);
     if (!context) {

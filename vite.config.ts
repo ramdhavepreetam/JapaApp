@@ -6,7 +6,7 @@ export default defineConfig({
   plugins: [
     react(),
     VitePWA({
-      registerType: 'autoUpdate',
+      registerType: 'prompt',
       // Use the existing /public/manifest.json rather than generating one
       manifest: false,
       workbox: {

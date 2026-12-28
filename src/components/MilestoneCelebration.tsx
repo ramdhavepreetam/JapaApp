@@ -14,7 +14,9 @@ const PARTICLES = Array.from({ length: 24 }, (_, i) => i);
 
 function playCelebrationSound() {
     try {
-        const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
+        const Ctx = window.AudioContext || (window as any).webkitAudioContext;
+        if (!Ctx) return;
+        const audioCtx = new Ctx();
         const playTone = (freq: number, start: number, dur: number, vol: number) => {
             const osc = audioCtx.createOscillator();
             const gain = audioCtx.createGain();
@@ -33,17 +35,19 @@ function playCelebrationSound() {
         playTone(660, 0.7, 0.6, 0.10);
         playTone(792, 1.4, 1.2, 0.09);
         playTone(528, 2.8, 0.8, 0.06);
+        setTimeout(() => { audioCtx.close().catch(() => {}); }, 4000);
     } catch {}
 }
 
 export const MilestoneCelebration: React.FC<MilestoneCelebrationProps> = ({ rank, onDismiss }) => {
     const { t } = useTranslation();
 
+    const rankId = rank?.id;
     useEffect(() => {
-        if (!rank) return;
+        if (!rankId) return;
         playCelebrationSound();
         triggerHaptic([300, 100, 300, 100, 300, 200, 700]);
-    }, [rank?.id]);
+    }, [rankId]);
 
     const subtitleKey = rank ? `ranks.${rank.id}_subtitle` : '';
 
@@ -158,7 +162,7 @@ export const MilestoneCelebration: React.FC<MilestoneCelebrationProps> = ({ rank
                                 userSelect: 'none',
                             }}
                         >
-                            {rank.titleEn}
+                            {t(`ranks.${rank.id}_title`, rank.titleEn)}
                         </Typography>
                     </motion.div>
 
@@ -189,7 +193,7 @@ export const MilestoneCelebration: React.FC<MilestoneCelebrationProps> = ({ rank
                             variant="caption"
                             sx={{ color: 'rgba(255,255,255,0.5)', letterSpacing: 2, textTransform: 'uppercase', userSelect: 'none' }}
                         >
-                            {t('ranks.tapToContine', 'Tap to continue')}
+                            {t('ranks.tapToContinue', 'Tap to continue')}
                         </Typography>
                     </motion.div>
                 </motion.div>

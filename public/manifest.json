@@ -15,32 +15,7 @@
       "src": "/favicon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
-      "purpose": "any maskable"
-    }
-  ],
-  "shortcuts": [
-    {
-      "name": "Start Japa",
-      "short_name": "Chant",
-      "description": "Open the mala counter and begin your japa session",
-      "url": "/?action=start-japa"
-    },
-    {
-      "name": "My Progress",
-      "short_name": "Progress",
-      "description": "View your japa streaks and lifetime rounds",
-      "url": "/progress"
-    }
-  ],
-  "related_applications": [
-    {
-      "platform": "play",
-      "url": "https://play.google.com/store/apps/details?id=com.dojapa.app",
-      "id": "com.dojapa.app"
-    },
-    {
-      "platform": "itunes",
-      "url": "https://apps.apple.com/app/dojapa/id0000000000"
+      "purpose": "any"
     }
   ],
   "prefer_related_applications": false

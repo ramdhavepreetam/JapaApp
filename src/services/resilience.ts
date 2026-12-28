@@ -14,27 +14,42 @@ export const shouldFallback = (error: any): boolean => {
 };
 
 export const withTimeout = <T>(promise: Promise<T>, ms: number = 12000): Promise<T> => {
-    return Promise.race([
-        promise,
-        new Promise<T>((_, reject) =>
-            setTimeout(() => reject(new Error("FIREBASE_TIMEOUT")), ms)
-        )
-    ]);
+    let timerId: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<T>((_, reject) => {
+        timerId = setTimeout(() => reject(new Error("FIREBASE_TIMEOUT")), ms);
+    });
+    return Promise.race([promise, timeoutPromise]).finally(() => {
+        if (timerId !== undefined) clearTimeout(timerId);
+    });
 };
 
+const FALLBACK_COOLDOWN_MS = 30000;
 let USE_MOCK_FALLBACK = false;
+let FALLBACK_ACTIVATED_AT = 0;
 
 export const resetFallbackState = () => {
     USE_MOCK_FALLBACK = false;
+    FALLBACK_ACTIVATED_AT = 0;
 };
 
-export const isFallbackMode = () => USE_MOCK_FALLBACK;
+export const isFallbackMode = () => {
+    if (!USE_MOCK_FALLBACK) return false;
+    // Allow automatic recovery after cooldown if the browser reports online,
+    // so a single transient timeout doesn't trap the user offline for the entire session.
+    const isBrowserOnline = typeof navigator === 'undefined' || navigator.onLine;
+    if (isBrowserOnline && Date.now() - FALLBACK_ACTIVATED_AT >= FALLBACK_COOLDOWN_MS) {
+        USE_MOCK_FALLBACK = false;
+        FALLBACK_ACTIVATED_AT = 0;
+        return false;
+    }
+    return true;
+};
 
 // Reset sticky fallback flag whenever the device reconnects so the next
 // Firestore call gets a real attempt instead of going straight to localStorage.
 if (typeof window !== 'undefined') {
     window.addEventListener('online', () => {
-        USE_MOCK_FALLBACK = false;
+        resetFallbackState();
     });
 }
 
@@ -44,7 +59,7 @@ export const runWithFallback = async <T>(
     contextString: string
 ): Promise<T> => {
     // If we already decided the backend is unreachable, skip straight to mock
-    if (USE_MOCK_FALLBACK) {
+    if (isFallbackMode()) {
         console.log(`[Offline/Demo] ${contextString}`);
         return fallbackFn();
     }
@@ -56,6 +71,7 @@ export const runWithFallback = async <T>(
         if (shouldFallback(error)) {
             console.warn(`Backend failed (${contextString}) - Switching to Offline Mode:`, error);
             USE_MOCK_FALLBACK = true;
+            FALLBACK_ACTIVATED_AT = Date.now();
             return fallbackFn();
         }
         // If it's a validation error or something else, rethrow

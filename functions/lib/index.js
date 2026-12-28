@@ -45,21 +45,40 @@ if (!admin.apps.length) {
  * preventing race conditions and unauthorized writes from the client.
  */
 exports.onUserCreated = functions.auth.user().onCreate(async (user) => {
+    var _a, _b;
+    // Skip anonymous guest sessions (e.g., QR pledge visitors) so they do not
+    // pollute the users collection or admin user counts.
+    if (!user.email && (!user.providerData || user.providerData.length === 0)) {
+        return;
+    }
     const db = admin.firestore();
     const userRef = db.doc(`users/${user.uid}`);
     const snap = await userRef.get();
-    if (snap.exists)
-        return; // Already created (e.g. by a concurrent client call)
+    if (snap.exists) {
+        // Backfill joinedAt if an existing doc was created without it
+        if (!((_a = snap.data()) === null || _a === void 0 ? void 0 : _a.joinedAt)) {
+            await userRef.set({
+                joinedAt: ((_b = snap.data()) === null || _b === void 0 ? void 0 : _b.createdAt) || admin.firestore.FieldValue.serverTimestamp(),
+            }, { merge: true });
+        }
+        return;
+    }
+    const now = admin.firestore.FieldValue.serverTimestamp();
     await userRef.set({
         uid: user.uid,
         displayName: user.displayName || 'Devotee',
         email: user.email || '',
         photoURL: user.photoURL || '',
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
+        role: 'user',
+        status: 'active',
+        plan: 'free',
+        createdAt: now,
+        joinedAt: now,
         stats: {
             totalMalas: 0,
             totalMantras: 0,
             streakDays: 0,
+            longestStreak: 0,
             lastChantDate: null,
         }
     });

@@ -39,19 +39,35 @@ export const MantraPlayerBar: React.FC<MantraPlayerBarProps> = ({ mantras, loadi
         }
     }, [mantras, selectedMantra]);
 
-    // Use a ref for isLooping so the ended handler always sees the latest value
-    // without needing to re-register listeners on every toggle
+    // Use refs so listeners always see latest values without re-registering
     const isLoopingRef = useRef(isLooping);
+    const speedRef = useRef<Speed>(speed);
+    const currentUrlRef = useRef<string>('');
+    const playReqIdRef = useRef(0);
     useEffect(() => { isLoopingRef.current = isLooping; }, [isLooping]);
+    useEffect(() => { speedRef.current = speed; }, [speed]);
 
     // Create Audio element inside the effect — avoids StrictMode double-mount
-    // firing error when cleanup sets src='' on the shared ref
+    // firing error when cleanup clears src
     useEffect(() => {
         const audio = new Audio();
         audioRef.current = audio;
 
         const onEnded = () => { if (!isLoopingRef.current) setIsPlaying(false); };
+        const onPlay = () => {
+            audio.playbackRate = speedRef.current;
+            setIsPlaying(true);
+        };
+        const onPause = () => {
+            setIsPlaying(false);
+        };
+        const onLoadedMetadata = () => {
+            audio.defaultPlaybackRate = speedRef.current;
+            audio.playbackRate = speedRef.current;
+        };
         const onError = () => {
+            // Ignore errors if no source is loaded
+            if (!currentUrlRef.current) return;
             const err = audio.error;
             const codes: Record<number, string> = {
                 1: 'Playback aborted.',
@@ -68,18 +84,26 @@ export const MantraPlayerBar: React.FC<MantraPlayerBarProps> = ({ mantras, loadi
         };
 
         audio.addEventListener('ended', onEnded);
+        audio.addEventListener('play', onPlay);
+        audio.addEventListener('pause', onPause);
+        audio.addEventListener('loadedmetadata', onLoadedMetadata);
         audio.addEventListener('error', onError);
         audio.addEventListener('timeupdate', onTimeUpdate);
 
         return () => {
             audio.removeEventListener('ended', onEnded);
+            audio.removeEventListener('play', onPlay);
+            audio.removeEventListener('pause', onPause);
+            audio.removeEventListener('loadedmetadata', onLoadedMetadata);
             audio.removeEventListener('error', onError);
             audio.removeEventListener('timeupdate', onTimeUpdate);
+            currentUrlRef.current = '';
             audio.pause();
-            audio.src = '';
+            audio.removeAttribute('src');
+            audio.load();
             audioRef.current = null;
         };
-    }, []); // eslint-disable-line react-hooks/exhaustive-deps
+    }, []);
 
     // Sync loop + speed whenever they change
     useEffect(() => {
@@ -87,22 +111,30 @@ export const MantraPlayerBar: React.FC<MantraPlayerBarProps> = ({ mantras, loadi
     }, [isLooping]);
 
     useEffect(() => {
-        if (audioRef.current) audioRef.current.playbackRate = speed;
+        if (audioRef.current) {
+            audioRef.current.defaultPlaybackRate = speed;
+            audioRef.current.playbackRate = speed;
+        }
     }, [speed]);
 
     const selectMantra = useCallback((mantra: Mantra) => {
         const audio = audioRef.current;
         if (!audio) return;
+        playReqIdRef.current += 1;
         audio.pause();
         setIsPlaying(false);
         setProgress(0);
         setSelectedMantra(mantra);
         if (mantra.audioUrl) {
+            currentUrlRef.current = mantra.audioUrl;
             audio.src = mantra.audioUrl;
             audio.loop = isLooping;
+            audio.defaultPlaybackRate = speed;
             audio.playbackRate = speed;
         } else {
-            audio.src = '';
+            currentUrlRef.current = '';
+            audio.removeAttribute('src');
+            audio.load();
         }
         setPickerOpen(false);
     }, [isLooping, speed]);
@@ -113,16 +145,23 @@ export const MantraPlayerBar: React.FC<MantraPlayerBarProps> = ({ mantras, loadi
         if (!audio || !selectedMantra?.audioUrl) return;
 
         if (isPlaying) {
+            playReqIdRef.current += 1;
             audio.pause();
             setIsPlaying(false);
         } else {
-            if (!audio.src) {
+            if (currentUrlRef.current !== selectedMantra.audioUrl) {
+                currentUrlRef.current = selectedMantra.audioUrl;
                 audio.src = selectedMantra.audioUrl;
                 audio.loop = isLooping;
+                audio.defaultPlaybackRate = speed;
                 audio.playbackRate = speed;
             }
-            audio.play().catch(() => setIsPlaying(false));
-            setIsPlaying(true);
+            const reqId = ++playReqIdRef.current;
+            audio.play().catch(() => {
+                if (playReqIdRef.current === reqId) {
+                    setIsPlaying(false);
+                }
+            });
         }
     }, [isPlaying, selectedMantra, isLooping, speed]);
 

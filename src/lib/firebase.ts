@@ -35,8 +35,16 @@ export const db = initializeFirestore(app, {
 // to a popup-free approach or App Check is enforced and tested independently.
 export const appCheck = null;
 
-// Analytics (enabled only when measurementId is configured)
-export const analytics = firebaseConfig.measurementId ? getAnalytics(app) : null;
+// Analytics (enabled only when measurementId is configured and supported)
+export const analytics = (() => {
+    if (!firebaseConfig.measurementId || typeof window === 'undefined') return null;
+    try {
+        return getAnalytics(app);
+    } catch (e) {
+        console.warn('Firebase Analytics unavailable:', e);
+        return null;
+    }
+})();
 
 // Helper to log if we are running in mock mode
 if (firebaseConfig.apiKey === "MOCK_KEY") {

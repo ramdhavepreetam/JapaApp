@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { motion, AnimatePresence } from 'framer-motion';
 import { Volume2, VolumeX, RotateCcw, Sparkles, Target, Users, Play, RotateCw, WifiOff, Wifi, Flame } from 'lucide-react';
@@ -13,6 +13,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { useCommunity } from '../contexts/CommunityContext';
 import { userService } from '../services/userService';
 import { syncService } from '../services/syncService';
+import { calculateStreak } from '../services/streakUtils';
 import { MantraPlayerBar } from './MantraPlayerBar';
 import { mantraService } from '../services/mantraService';
 import { Mantra } from '../types/mantra';
@@ -71,6 +72,45 @@ export const JapaCounter: React.FC<JapaCounterProps> = ({
         localStorage.setItem('japa_focus_mode', String(next));
     };
     const [streakDays, setStreakDays] = useState<number>(0);
+    const lastChantDateRef = useRef<string | null>(null);
+    const audioCtxRef = useRef<AudioContext | null>(null);
+    const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const isSyncingPendingRef = useRef(false);
+
+    const showFeedback = useCallback((msg: string, durationMs: number = 2500) => {
+        if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
+        setFeedback(msg);
+        feedbackTimerRef.current = setTimeout(() => {
+            setFeedback(null);
+            feedbackTimerRef.current = null;
+        }, durationMs);
+    }, []);
+
+    useEffect(() => {
+        return () => {
+            if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
+            if (audioCtxRef.current) {
+                audioCtxRef.current.close().catch(() => {});
+                audioCtxRef.current = null;
+            }
+        };
+    }, []);
+
+    const getAudioContext = useCallback((): AudioContext | null => {
+        try {
+            const Ctx = window.AudioContext || (window as any).webkitAudioContext;
+            if (!Ctx) return null;
+            if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+                audioCtxRef.current = new Ctx();
+            }
+            if (audioCtxRef.current.state === 'suspended') {
+                audioCtxRef.current.resume().catch(() => {});
+            }
+            return audioCtxRef.current;
+        } catch {
+            return null;
+        }
+    }, []);
     const [mantras, setMantras] = useState<Mantra[]>([]);
     const [mantrasLoading, setMantrasLoading] = useState(true);
     const [mantraFontSize, setMantraFontSize] = useState<number>(() => {
@@ -112,26 +152,38 @@ export const JapaCounter: React.FC<JapaCounterProps> = ({
         }).catch(() => setMantrasLoading(false));
     }, []);
 
-    // On mount, silently restore totalMalas from Firestore if it's higher than localStorage.
+    // On mount, silently restore totalMalas & totalCounts from Firestore if higher than localStorage.
     // Protects against: browser storage clear, iOS Safari 7-day ITP purge, new device.
-    // Only runs once per login session. Never overwrites local data with a lower value.
     useEffect(() => {
-        if (!user) return;
+        if (!user || mode === 'guest-pledge') return;
+        let cancelled = false;
         userService.getUserProfile(user.uid).then(profile => {
-            if (!profile) return;
+            if (cancelled || !profile) return;
             const firestoreMalas = profile.stats?.totalMalas || 0;
+            const firestoreMantras = profile.stats?.totalMantras || 0;
             const local = storage.get();
+            let changed = false;
             if (firestoreMalas > local.totalMalas) {
-                const updated = storage.get();
-                updated.totalMalas = firestoreMalas;
-                storage.save(updated);
-                setData(storage.get());
+                local.totalMalas = firestoreMalas;
+                changed = true;
             }
+            if (firestoreMantras > local.totalCounts) {
+                local.totalCounts = firestoreMantras;
+                changed = true;
+            }
+            if (changed) {
+                storage.save(local);
+                const fresh = storage.get();
+                setData(fresh);
+                onRankChange?.(getRankForJaps(fresh.totalCounts));
+            }
+            lastChantDateRef.current = profile.stats?.lastChantDate || null;
             if (profile.stats?.streakDays) {
                 setStreakDays(profile.stats.streakDays);
             }
         }).catch(() => {}); // silent — never disrupts the counter
-    }, [user]);
+        return () => { cancelled = true; };
+    }, [user, mode, onRankChange]);
 
     useEffect(() => {
         const handleOnline = () => setIsOnline(true);
@@ -145,24 +197,30 @@ export const JapaCounter: React.FC<JapaCounterProps> = ({
     }, []);
 
     const syncPending = useCallback(async () => {
-        if (!user || !navigator.onLine) return;
-        const current = storage.get();
-        for (const item of current.pendingSync) {
-            try {
-                await userService.updateUserStats(user.uid, item.malas, item.counts);
-                storage.dequeueSync(item.id);
-            } catch (e) {
-                console.error('Failed to sync session item', e);
-                break;
+        if (!user || user.isAnonymous || mode === 'guest-pledge' || !navigator.onLine) return;
+        if (isSyncingPendingRef.current) return;
+        isSyncingPendingRef.current = true;
+        try {
+            const current = storage.get();
+            for (const item of current.pendingSync) {
+                try {
+                    await userService.updateUserStatsRemote(user.uid, item.malas, item.counts);
+                    storage.dequeueSync(item.id);
+                } catch (e) {
+                    console.error('Failed to sync session item', e);
+                    break;
+                }
             }
+            setData(storage.get());
+        } finally {
+            isSyncingPendingRef.current = false;
         }
-        setData(storage.get());
-    }, [user]);
+    }, [user, mode]);
 
     const queueSync = useCallback((counts: number, malas: number) => {
         if (counts <= 0 && malas <= 0) return;
         const item: PendingSyncItem = {
-            id: `sync_${Date.now()}`,
+            id: `sync_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
             createdAt: new Date().toISOString(),
             counts,
             malas,
@@ -181,7 +239,8 @@ export const JapaCounter: React.FC<JapaCounterProps> = ({
     const playClickSound = () => {
         if (!soundEnabled) return;
         try {
-            const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
+            const audioCtx = getAudioContext();
+            if (!audioCtx) return;
             const oscillator = audioCtx.createOscillator();
             const gainNode = audioCtx.createGain();
 
@@ -203,7 +262,8 @@ export const JapaCounter: React.FC<JapaCounterProps> = ({
     const playMalaCompletionSound = () => {
         if (!soundEnabled) return;
         try {
-            const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
+            const audioCtx = getAudioContext();
+            if (!audioCtx) return;
 
             const playTone = (frequency: number, startOffset: number, duration: number, volume: number) => {
                 const oscillator = audioCtx.createOscillator();
@@ -233,16 +293,16 @@ export const JapaCounter: React.FC<JapaCounterProps> = ({
         }
     };
 
-    const submitCommunityEntry = async (malas: number, mantras: number) => {
-        if (!user || !contextId) return;
+    const submitCommunityEntry = async (malas: number, mantras: number): Promise<boolean> => {
+        if (!user || !contextId) return false;
 
-        // Dynamic import to avoid circular dep if any (safeguard)
         const { communityJapaService } = await import('../services/communityJapaService');
         const { Timestamp } = await import('firebase/firestore');
 
-        const entryId = `${user.uid}_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+        const entryId = `${user.uid}_${Date.now()}_${Math.random().toString(36).slice(2, 11)}`;
         const entry = {
             id: entryId,
+            uid: user.uid,
             userId: user.uid,
             communityId: contextId,
             malas,
@@ -252,24 +312,25 @@ export const JapaCounter: React.FC<JapaCounterProps> = ({
             photoURL: user.photoURL || '',
         };
 
+        let ok = false;
         try {
             await communityJapaService.submitJapaEntry(contextId, entry);
             if (onSaved) onSaved(malas, mantras);
+            ok = true;
         } catch (e) {
             console.error("Failed to submit community entry", e);
+            showFeedback('Could not save offering to community. Please try again.', 3500);
         }
 
-        // Whether it went to Firestore or the local queue, immediately try
-        // to flush the queue so the entry reaches Firebase without waiting
-        // for the next online event.
+        // Flush any queued entries without waiting for the next online event.
         syncService.syncAll();
+        return ok;
     };
 
     const handleTap = async ({ hapticHandled = false }: { hapticHandled?: boolean } = {}) => {
         // Guard: don't count if session not started
         if (!data.session.active) {
-            setFeedback(t('counter.startPrompt'));
-            setTimeout(() => setFeedback(null), 2000);
+            showFeedback(t('counter.startPrompt'), 2000);
             return;
         }
         if (!hapticHandled) {
@@ -285,6 +346,14 @@ export const JapaCounter: React.FC<JapaCounterProps> = ({
             triggerHaptic(MALA_COMPLETION_HAPTIC_PATTERN);
             playMalaCompletionSound();
 
+            // Update local streak display immediately
+            const updatedRank = getRankForJaps(result.newData.totalCounts);
+            if (user && mode !== 'guest-pledge') {
+                const nextStreak = calculateStreak(lastChantDateRef.current, streakDays);
+                lastChantDateRef.current = getTodayDate();
+                setStreakDays(nextStreak);
+            }
+
             // Milestone / rank detection
             const crossed = getCrossedMilestone(prevCounts, result.newData.totalCounts);
             if (crossed && !isMilestoneSeen(crossed.id)) {
@@ -292,33 +361,31 @@ export const JapaCounter: React.FC<JapaCounterProps> = ({
                 onMilestoneReached?.(crossed);
                 onRankChange?.(crossed);
                 track.milestoneReached(crossed.id, result.newData.totalCounts);
-            } else {
-                const newRank = getRankForJaps(result.newData.totalCounts);
-                if (newRank.id !== getRankForJaps(prevCounts).id) {
-                    onRankChange?.(newRank);
-                }
+            } else if (updatedRank.id !== getRankForJaps(prevCounts).id) {
+                onRankChange?.(updatedRank);
             }
-
-            const msg = mode === 'community' ? t('counter.malaOffered')
-                : (mode === 'pledge' || mode === 'guest-pledge' || mode === 'personal-pledge') ? t('counter.contributionSent')
-                    : t('counter.malaCompleted');
-
-            setFeedback(msg);
-            setTimeout(() => setFeedback(null), 3000);
 
             if (mode === 'guest-pledge' && contextId) {
                 import('../services/pledgeService').then(({ pledgeService }) => {
                     pledgeService.guestContribute(contextId, 1)
-                        .then(() => onSaved?.(1, 108))
-                        .catch((err: unknown) => console.error('Guest pledge contribute failed', err));
+                        .then(() => {
+                            showFeedback(t('counter.contributionSent'), 3000);
+                            onSaved?.(1, 108);
+                        })
+                        .catch((err: unknown) => {
+                            console.error('Guest pledge contribute failed', err);
+                            showFeedback('Failed to submit contribution. Please try again.', 3500);
+                        });
                 });
             } else if (user) {
                 // 1. Community Mode
                 if (mode === 'community' && contextId) {
-                    await submitCommunityEntry(1, 108);
+                    const ok = await submitCommunityEntry(1, 108);
+                    if (ok) showFeedback(t('counter.malaOffered'), 3000);
                 }
                 // 2. Community Pledge Mode
                 else if (mode === 'pledge' && contextId) {
+                    showFeedback(t('counter.contributionSent'), 3000);
                     import('../services/pledgeService').then(({ pledgeService: communityService }) => {
                         communityService.contribute(contextId!, user.uid, 1)
                             .then(() => {
@@ -326,39 +393,41 @@ export const JapaCounter: React.FC<JapaCounterProps> = ({
                             })
                             .catch((err: unknown) => console.error('Pledge contribute failed', err));
                     });
-                    userService.updateUserStats(user.uid, 1, 108).catch(() => { queueSync(108, 1); syncPending(); });
+                    userService.updateUserStats(user.uid, 1, 108, updatedRank.id).catch(() => { queueSync(108, 1); syncPending(); });
                 }
                 // 3. Personal Pledge Mode
                 else if (mode === 'personal-pledge' && contextId && activePersonalPledge) {
-                    setPersonalMalasAdded(prev => {
-                        const next = prev + 1;
-                        const newTotal = activePersonalPledge.currentMalas + next;
-                        if (newTotal >= activePersonalPledge.targetMalas) {
-                            onPersonalPledgeComplete?.(activePersonalPledge);
-                        }
-                        return next;
-                    });
-                    import('../services/personalPledgeService').then(({ personalPledgeService }) => {
-                        personalPledgeService.contributeToPersonalPledge(user.uid, contextId!, 1)
-                            .catch((err: unknown) => console.error('Personal pledge contribute failed', err));
-                    });
-                    userService.updateUserStats(user.uid, 1, 108).catch(() => { queueSync(108, 1); syncPending(); });
+                    showFeedback(t('counter.contributionSent'), 3000);
+                    const nextAdded = personalMalasAdded + 1;
+                    setPersonalMalasAdded(nextAdded);
+                    const reachedTarget = activePersonalPledge.currentMalas + nextAdded >= activePersonalPledge.targetMalas;
+                    userService.updateUserStats(user.uid, 1, 108, updatedRank.id).catch(() => { queueSync(108, 1); syncPending(); });
+                    try {
+                        const { personalPledgeService } = await import('../services/personalPledgeService');
+                        await personalPledgeService.contributeToPersonalPledge(user.uid, contextId!, 1);
+                    } catch (err) {
+                        console.error('Personal pledge contribute failed', err);
+                    }
+                    if (reachedTarget) {
+                        onPersonalPledgeComplete?.(activePersonalPledge);
+                    }
                 }
                 // 4. Personal Mode
                 else {
-                    userService.updateUserStats(user.uid, 1, 108).catch(() => { queueSync(108, 1); syncPending(); });
+                    showFeedback(t('counter.malaCompleted'), 3000);
+                    userService.updateUserStats(user.uid, 1, 108, updatedRank.id).catch(() => { queueSync(108, 1); syncPending(); });
                 }
+            } else {
+                showFeedback(t('counter.malaCompleted'), 3000);
             }
         }
     };
 
-    // ... Controls (Reset/Start/Pause) ...
-    // Note: Re-implementing simplified controllers for brevity as the logic is identical
     const handleReset = (e: React.MouseEvent) => {
         e.stopPropagation();
         if (confirm("Reset today's progress?")) { setData({ ...storage.resetToday() }); }
     };
-    const handleStartSession = () => { setData({ ...storage.startSession() }); setFeedback(t('counter.startSession')); setTimeout(() => setFeedback(null), 2000); };
+    const handleStartSession = () => { setData({ ...storage.startSession() }); showFeedback(t('counter.startSession'), 2000); };
 
     const handleIOSNativeHapticTap = (e: React.MouseEvent<HTMLInputElement>) => {
         e.stopPropagation();
@@ -369,21 +438,14 @@ export const JapaCounter: React.FC<JapaCounterProps> = ({
         if (!data.session.active && data.session.counts === 0) return;
         if (!confirm("Reset this session? Your session progress will be saved.")) return;
 
-        // If ending session, we might want to save progress?
-        // Existing logic enqued sync. 
-        // For Community Mode, we should probably submit the partial session?
-        // The prompt says "When a mala completes or user saves". This is "Reset" which users effectively use as "Save & End".
-
         const leftoverCounts = data.session.counts % 108;
 
-        if (leftoverCounts > 0 && user) {
+        if (leftoverCounts > 0 && user && !user.isAnonymous && mode !== 'guest-pledge') {
             if (mode === 'community' && contextId) {
-                // Submit session totals
                 await submitCommunityEntry(0, leftoverCounts);
             } else {
-                // Personal/Pledge queue logic
                 const item: PendingSyncItem = {
-                    id: `session_${Date.now()}`,
+                    id: `session_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
                     createdAt: new Date().toISOString(),
                     counts: leftoverCounts,
                     malas: 0,
@@ -396,9 +458,8 @@ export const JapaCounter: React.FC<JapaCounterProps> = ({
         setData({ ...storage.resetSession() });
         setFocusMode(false);
         localStorage.setItem('japa_focus_mode', 'false');
-        setFeedback("Session saved & reset");
-        setTimeout(() => setFeedback(null), 2000);
-        if (mode !== 'community') syncPending();
+        showFeedback("Session saved & reset", 2000);
+        if (mode !== 'community' && mode !== 'guest-pledge') syncPending();
     };
 
 
@@ -408,6 +469,7 @@ export const JapaCounter: React.FC<JapaCounterProps> = ({
             aria-label={t('counter.addChant')}
             tabIndex={0}
             onKeyDown={(e) => {
+                if (e.target !== e.currentTarget) return;
                 if (e.key === 'Enter' || e.key === ' ') {
                     e.preventDefault();
                     handleTap();
@@ -432,12 +494,17 @@ export const JapaCounter: React.FC<JapaCounterProps> = ({
             }}
             onClick={() => { handleTap(); }}
         >
-            {/* Mantra Audio Player Bar */}
-            {!effectiveFocusMode && (
-                <Box sx={{ pointerEvents: 'auto', zIndex: 20 }} onClick={e => e.stopPropagation()}>
-                    <MantraPlayerBar mantras={mantras} loading={mantrasLoading} />
-                </Box>
-            )}
+            {/* Mantra Audio Player Bar — kept mounted during Focus Mode so audio keeps playing */}
+            <Box
+                sx={{
+                    pointerEvents: 'auto',
+                    zIndex: 20,
+                    display: effectiveFocusMode ? 'none' : 'block',
+                }}
+                onClick={e => e.stopPropagation()}
+            >
+                <MantraPlayerBar mantras={mantras} loading={mantrasLoading} />
+            </Box>
 
             {/* Header / Top Bar */}
             <Box sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', pl: 2, pr: 2, py: 2, zIndex: 10, pointerEvents: 'none' }}>
@@ -455,7 +522,7 @@ export const JapaCounter: React.FC<JapaCounterProps> = ({
                         <IconButton
                             onClick={handleReset}
                             color="secondary"
-                            aria-label={t('counter.resetSession')}
+                            aria-label="Reset today's progress"
                             sx={{ bgcolor: 'rgba(136, 19, 55, 0.1)', '&:hover': { bgcolor: 'rgba(136, 19, 55, 0.2)' } }}
                         >
                             <RotateCcw size={24} />
@@ -541,7 +608,7 @@ export const JapaCounter: React.FC<JapaCounterProps> = ({
                                 sx={{ bgcolor: 'primary.main', color: 'primary.contrastText', boxShadow: 3, fontWeight: 700 }}
                             />
                         </Zoom>
-                        <Box sx={{ display: 'flex', gap: 2, bgcolor: 'rgba(255,255,255,0.9)', px: 2, py: 0.5, borderRadius: 4, boxShadow: 1 }}>
+                        <Box sx={{ display: 'flex', gap: 2, bgcolor: 'background.paper', px: 2, py: 0.5, borderRadius: 4, boxShadow: 1 }}>
                             {mode === 'pledge' && (
                                 <Typography variant="caption" sx={{ display: 'flex', alignItems: 'center', gap: 0.5, fontWeight: 600, color: 'primary.dark' }}>
                                     <Target size={14} /> My Total: {myContribution}
@@ -568,7 +635,7 @@ export const JapaCounter: React.FC<JapaCounterProps> = ({
                                 sx={{ bgcolor: 'secondary.main', color: 'secondary.contrastText', boxShadow: 3, fontWeight: 700 }}
                             />
                         </Zoom>
-                        <Box sx={{ display: 'flex', gap: 2, bgcolor: 'rgba(255,255,255,0.9)', px: 2, py: 0.5, borderRadius: 4, boxShadow: 1 }}>
+                        <Box sx={{ display: 'flex', gap: 2, bgcolor: 'background.paper', px: 2, py: 0.5, borderRadius: 4, boxShadow: 1 }}>
                             <Typography variant="caption" sx={{ display: 'flex', alignItems: 'center', gap: 0.5, fontWeight: 600, color: 'primary.dark' }}>
                                 <Target size={14} /> {activePersonalPledge.currentMalas + personalMalasAdded} / {activePersonalPledge.targetMalas} malas
                             </Typography>

@@ -14,19 +14,20 @@ import { format, formatDistanceToNow } from 'date-fns';
 interface CommunityMembersTabProps {
     communityId: string;
     currentUserRole?: UserRole;
+    onCommunityUpdated?: () => void;
 }
 
-export const CommunityMembersTab: React.FC<CommunityMembersTabProps> = ({ communityId, currentUserRole }) => {
+export const CommunityMembersTab: React.FC<CommunityMembersTabProps> = ({ communityId, currentUserRole, onCommunityUpdated }) => {
     const { t } = useTranslation();
     const { user } = useAuth();
     const [subTab, setSubTab] = useState(0); // 0: Members, 1: Requests
     const [members, setMembers] = useState<CommunityMember[]>([]);
     const [requests, setRequests] = useState<JoinRequest[]>([]);
+    const [processingUid, setProcessingUid] = useState<string | null>(null);
 
     const isAdmin = currentUserRole === 'admin' || currentUserRole === 'owner';
 
     const loadData = async () => {
-
         try {
             const mems = await communityService.getCommunityMembers(communityId);
             setMembers(mems);
@@ -36,28 +37,41 @@ export const CommunityMembersTab: React.FC<CommunityMembersTabProps> = ({ commun
             }
         } catch (e) {
             console.error("Failed to load members", e);
-        } finally {
-
         }
     };
 
     useEffect(() => {
         loadData();
-    }, [communityId, subTab]);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [communityId, subTab, isAdmin]);
 
     const handleApprove = async (req: JoinRequest) => {
-        if (!user) return;
+        if (!user || processingUid) return;
+        setProcessingUid(req.user.uid);
         try {
             await communityService.approveMember(communityId, req.user.uid, user.uid);
-            loadData();
-        } catch (e) { console.error(e); }
+            await loadData();
+            onCommunityUpdated?.();
+        } catch (e: any) {
+            console.error(e);
+            alert(e?.message || 'Failed to approve request.');
+        } finally {
+            setProcessingUid(null);
+        }
     };
 
     const handleReject = async (req: JoinRequest) => {
+        if (processingUid) return;
+        setProcessingUid(req.user.uid);
         try {
             await communityService.rejectMember(communityId, req.user.uid);
-            loadData();
-        } catch (e) { console.error(e); }
+            await loadData();
+        } catch (e: any) {
+            console.error(e);
+            alert(e?.message || 'Failed to reject request.');
+        } finally {
+            setProcessingUid(null);
+        }
     };
 
     return (
@@ -76,11 +90,12 @@ export const CommunityMembersTab: React.FC<CommunityMembersTabProps> = ({ commun
                         currentUserRole={currentUserRole}
                         currentUserId={user?.uid}
                         communityId={communityId}
-                        refresh={loadData}
+                        refresh={() => { loadData(); onCommunityUpdated?.(); }}
                     />
                 ) : (
                     <RequestList
                         requests={requests}
+                        processingUid={processingUid}
                         onApprove={handleApprove}
                         onReject={handleReject}
                     />
@@ -198,31 +213,47 @@ const MemberItem: React.FC<{
 // Helper
 const formatMemberJoinDate = (ts: any) => {
     if (!ts) return '';
-    if (ts.toDate) return format(ts.toDate(), 'MMM d, yyyy');
+    if (typeof ts.toDate === 'function') return format(ts.toDate(), 'MMM d, yyyy');
+    if (typeof ts.seconds === 'number') return format(new Date(ts.seconds * 1000), 'MMM d, yyyy');
     return '';
-}
+};
 
-const RequestList: React.FC<{ requests: JoinRequest[], onApprove: (r: JoinRequest) => void, onReject: (r: JoinRequest) => void }> = ({ requests, onApprove, onReject }) => {
+const formatRequestTime = (ts: any) => {
+    if (!ts) return 'just now';
+    if (typeof ts.toDate === 'function') return formatDistanceToNow(ts.toDate());
+    if (typeof ts.seconds === 'number') return formatDistanceToNow(new Date(ts.seconds * 1000));
+    return 'just now';
+};
+
+const RequestList: React.FC<{
+    requests: JoinRequest[],
+    processingUid: string | null,
+    onApprove: (r: JoinRequest) => void,
+    onReject: (r: JoinRequest) => void
+}> = ({ requests, processingUid, onApprove, onReject }) => {
     const { t } = useTranslation();
     if (requests.length === 0) return <Box p={2}><Typography color="text.secondary">{t('members.noPending')}</Typography></Box>;
 
     return (
         <List>
-            {requests.map(req => (
-                <ListItem key={req.id}>
-                    <ListItemAvatar>
-                        <Avatar src={req.user.photoURL} />
-                    </ListItemAvatar>
-                    <ListItemText
-                        primary={req.user.displayName}
-                        secondary={`${t('members.requested')} ${formatDistanceToNow(req.requestedAt.toDate())} ${t('members.ago')}`}
-                    />
-                    <Box>
-                        <IconButton color="success" onClick={() => onApprove(req)}><UserCheck /></IconButton>
-                        <IconButton color="error" onClick={() => onReject(req)}><UserX /></IconButton>
-                    </Box>
-                </ListItem>
-            ))}
+            {requests.map(req => {
+                const busy = processingUid === req.user.uid;
+                return (
+                    <ListItem key={req.id}>
+                        <ListItemAvatar>
+                            <Avatar src={req.user.photoURL} />
+                        </ListItemAvatar>
+                        <ListItemText
+                            primary={req.user.displayName}
+                            secondary={`${t('members.requested')} ${formatRequestTime(req.requestedAt)} ${t('members.ago')}`}
+                        />
+                        <Box>
+                            <IconButton color="success" disabled={busy} onClick={() => onApprove(req)}><UserCheck /></IconButton>
+                            <IconButton color="error" disabled={busy} onClick={() => onReject(req)}><UserX /></IconButton>
+                        </Box>
+                    </ListItem>
+                );
+            })}
         </List>
     );
 };

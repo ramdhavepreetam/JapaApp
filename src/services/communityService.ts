@@ -45,9 +45,12 @@ export const communityService = {
                     throw new Error("You can create up to 3 communities. Delete one to create a new one.");
                 }
 
+                const trimmedName = payload.name.trim();
+                const trimmedDesc = payload.description.trim();
+
                 // Uniqueness: community name must be unique
                 const nameCheck = await getDocs(
-                    query(collection(db, 'communities'), where('name', '==', payload.name), limit(1))
+                    query(collection(db, 'communities'), where('name', '==', trimmedName), limit(1))
                 );
                 if (!nameCheck.empty) {
                     throw new Error("A community with this name already exists. Please choose a different name.");
@@ -59,8 +62,8 @@ export const communityService = {
                 const commRef = doc(collection(db, 'communities'));
                 const communityData: Community = {
                     id: commRef.id,
-                    name: payload.name,
-                    description: payload.description,
+                    name: trimmedName,
+                    description: trimmedDesc,
                     imageUrl: payload.imageUrl || '',
                     creatorId: payload.creator.uid,
                     createdAt: Timestamp.now(),
@@ -119,7 +122,7 @@ export const communityService = {
                     totalMalas: 0,
                     totalMantras: 0,
                     status: 'active'
-                });
+                }, { skipCountIncrement: true });
                 return id;
             },
             "Create Community"
@@ -216,12 +219,12 @@ export const communityService = {
             async () => {
                 const data = localStore.getMyCommunities(uid);
                 return data.map(d => ({
-                    uid: uid,
+                    uid,
                     communityId: d.communityId,
                     role: d.role as UserRole,
-                    joinedAt: Timestamp.now(),
-                    totalMalas: 0,
-                    totalMantras: 0,
+                    joinedAt: d.joinedAt || Timestamp.now(),
+                    totalMalas: d.totalMalas || 0,
+                    totalMantras: d.totalMantras || 0,
                     status: 'active'
                 }));
             },
@@ -249,26 +252,34 @@ export const communityService = {
 
                     if (!commSnap.exists()) throw new Error("Community not found");
                     const comm = commSnap.data() as Community;
+                    if (comm.isPrivate) throw new Error("This community is private. Please join with an invite code.");
                     if (comm.requiresApproval) throw new Error("This community requires approval to join.");
 
                     if (memberSnap.exists()) {
                         const status = memberSnap.data()?.status;
                         if (status === 'banned') throw new Error("You are banned from this community.");
                         if (status === 'active') return; // Already a member — idempotent
-                    }
 
-                    // All writes after all reads
-                    transaction.set(memberRef, {
-                        uid: userProfile.uid,
-                        communityId: communityId,
-                        displayName: userProfile.displayName || '',
-                        photoURL: userProfile.photoURL || '',
-                        role: 'member',
-                        joinedAt: serverTimestamp(),
-                        totalMalas: 0,
-                        totalMantras: 0,
-                        status: 'active'
-                    });
+                        // Returning member (status === 'left'): preserve prior contribution totals
+                        transaction.update(memberRef, {
+                            status: 'active',
+                            displayName: userProfile.displayName || '',
+                            photoURL: userProfile.photoURL || '',
+                            joinedAt: serverTimestamp()
+                        });
+                    } else {
+                        transaction.set(memberRef, {
+                            uid: userProfile.uid,
+                            communityId: communityId,
+                            displayName: userProfile.displayName || '',
+                            photoURL: userProfile.photoURL || '',
+                            role: 'member',
+                            joinedAt: serverTimestamp(),
+                            totalMalas: 0,
+                            totalMantras: 0,
+                            status: 'active'
+                        });
+                    }
                     transaction.update(commRef, { membersCount: increment(1) });
                 });
                 track.communityJoined(communityId);
@@ -359,29 +370,35 @@ export const communityService = {
 
                 const memberId = `${communityId}_${userProfile.uid}`;
                 const memberRef = doc(db, 'community_members', memberId);
-                const memberSnap = await getDoc(memberRef);
-                if (memberSnap.exists()) {
-                    const status = memberSnap.data()?.status;
-                    if (status === 'banned') throw new Error("Banned from this community");
-                    if (status === 'active') throw new Error("Already a member");
-                }
 
-                const batch = writeBatch(db);
-                batch.set(memberRef, {
-                    uid: userProfile.uid,
-                    communityId: communityId,
-                    displayName: userProfile.displayName || '',
-                    photoURL: userProfile.photoURL || '',
-                    role: 'member',
-                    joinedAt: serverTimestamp(),
-                    totalMalas: 0,
-                    totalMantras: 0,
-                    status: 'active'
+                await runTransaction(db, async (transaction) => {
+                    const memberSnap = await transaction.get(memberRef);
+                    if (memberSnap.exists()) {
+                        const status = memberSnap.data()?.status;
+                        if (status === 'banned') throw new Error("Banned from this community");
+                        if (status === 'active') throw new Error("Already a member");
+
+                        transaction.update(memberRef, {
+                            status: 'active',
+                            displayName: userProfile.displayName || '',
+                            photoURL: userProfile.photoURL || '',
+                            joinedAt: serverTimestamp()
+                        });
+                    } else {
+                        transaction.set(memberRef, {
+                            uid: userProfile.uid,
+                            communityId: communityId,
+                            displayName: userProfile.displayName || '',
+                            photoURL: userProfile.photoURL || '',
+                            role: 'member',
+                            joinedAt: serverTimestamp(),
+                            totalMalas: 0,
+                            totalMantras: 0,
+                            status: 'active'
+                        });
+                    }
+                    transaction.update(commDoc.ref, { membersCount: increment(1) });
                 });
-                if (!memberSnap.exists() || memberSnap.data()?.status !== 'active') {
-                    batch.update(commDoc.ref, { membersCount: increment(1) });
-                }
-                await batch.commit();
                 track.communityJoined(communityId);
             },
             async () => {
@@ -400,28 +417,43 @@ export const communityService = {
         return runWithFallback(
             async () => {
                 const reqRef = doc(db, 'community_join_requests', `${communityId}_${memberUid}`);
-                const reqSnap = await getDoc(reqRef);
-                if (!reqSnap.exists()) throw new Error("Request not found");
-
-                const reqData = reqSnap.data() as JoinRequest;
                 const memberRef = doc(db, 'community_members', `${communityId}_${memberUid}`);
                 const commRef = doc(db, 'communities', communityId);
 
-                const batch = writeBatch(db);
-                batch.set(memberRef, {
-                    uid: memberUid,
-                    communityId: communityId,
-                    displayName: reqData.user?.displayName || '',
-                    photoURL: reqData.user?.photoURL || '',
-                    role: 'member',
-                    joinedAt: serverTimestamp(),
-                    totalMalas: 0,
-                    totalMantras: 0,
-                    status: 'active'
+                await runTransaction(db, async (transaction) => {
+                    const reqSnap = await transaction.get(reqRef);
+                    if (!reqSnap.exists()) throw new Error("Request not found");
+                    const memberSnap = await transaction.get(memberRef);
+
+                    const reqData = reqSnap.data() as JoinRequest;
+                    const alreadyActive = memberSnap.exists() && memberSnap.data()?.status === 'active';
+
+                    if (memberSnap.exists()) {
+                        transaction.update(memberRef, {
+                            status: 'active',
+                            displayName: reqData.user?.displayName || memberSnap.data()?.displayName || '',
+                            photoURL: reqData.user?.photoURL || memberSnap.data()?.photoURL || '',
+                            joinedAt: serverTimestamp()
+                        });
+                    } else {
+                        transaction.set(memberRef, {
+                            uid: memberUid,
+                            communityId: communityId,
+                            displayName: reqData.user?.displayName || '',
+                            photoURL: reqData.user?.photoURL || '',
+                            role: 'member',
+                            joinedAt: serverTimestamp(),
+                            totalMalas: 0,
+                            totalMantras: 0,
+                            status: 'active'
+                        });
+                    }
+
+                    if (!alreadyActive) {
+                        transaction.update(commRef, { membersCount: increment(1) });
+                    }
+                    transaction.delete(reqRef);
                 });
-                batch.update(commRef, { membersCount: increment(1) });
-                batch.delete(reqRef);
-                await batch.commit();
             },
             async () => { /* Cannot approve while offline */ },
             "Approve Member"
@@ -490,14 +522,20 @@ export const communityService = {
             async () => {
                 const memberRef = doc(db, 'community_members', `${communityId}_${memberUid}`);
                 const commRef = doc(db, 'communities', communityId);
-                const batch = writeBatch(db);
-                if (action === 'ban') {
-                    batch.update(memberRef, { status: 'banned' });
-                } else {
-                    batch.delete(memberRef);
-                }
-                batch.update(commRef, { membersCount: increment(-1) });
-                await batch.commit();
+                await runTransaction(db, async (transaction) => {
+                    const memberSnap = await transaction.get(memberRef);
+                    if (!memberSnap.exists()) return;
+                    const wasActive = memberSnap.data()?.status === 'active';
+
+                    if (action === 'ban') {
+                        transaction.update(memberRef, { status: 'banned' });
+                    } else {
+                        transaction.delete(memberRef);
+                    }
+                    if (wasActive) {
+                        transaction.update(commRef, { membersCount: increment(-1) });
+                    }
+                });
             },
             async () => { /* Cannot remove/ban while offline */ },
             "Remove or Ban Member"
@@ -555,11 +593,12 @@ export const communityService = {
      */
     updateCommunity: async (communityId: string, updates: Partial<Community>): Promise<void> => {
         const ALLOWED_FIELDS: (keyof Community)[] = [
-            'name', 'description', 'imageUrl', 'isPrivate', 'requiresApproval', 'tags', 'inviteCode'
+            'name', 'description', 'imageUrl', 'isPrivate', 'requiresApproval',
+            'tags', 'inviteCode', 'chatEnabled', 'feedEnabled', 'counterEnabled'
         ];
         const safeUpdates: Partial<Community> = {};
         for (const key of ALLOWED_FIELDS) {
-            if (key in updates) {
+            if (key in updates && updates[key] !== undefined) {
                 (safeUpdates as any)[key] = (updates as any)[key];
             }
         }

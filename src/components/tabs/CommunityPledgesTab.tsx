@@ -31,6 +31,7 @@ export const CommunityPledgesTab: React.FC<CommunityPledgesTabProps> = ({ commun
         open: false, pledge: null, malas: ''
     });
     const [contributing, setContributing] = useState(false);
+    const [actionBusy, setActionBusy] = useState(false);
 
     const isAdmin = currentUserRole === 'owner' || currentUserRole === 'admin';
 
@@ -75,11 +76,15 @@ export const CommunityPledgesTab: React.FC<CommunityPledgesTabProps> = ({ commun
             setContributeDialog({ open: true, pledge, malas: '' });
             return;
         }
+        if (actionBusy) return;
+        setActionBusy(true);
         try {
             await pledgeService.joinPledge(pledge, user as User, false);
             await load();
         } catch (e: unknown) {
             setError(getErrorMessage(e, 'Failed to join pledge'));
+        } finally {
+            setActionBusy(false);
         }
     };
 
@@ -100,12 +105,15 @@ export const CommunityPledgesTab: React.FC<CommunityPledgesTabProps> = ({ commun
     };
 
     const handleLeave = async (pledge: Pledge) => {
-        if (!user) return;
+        if (!user || actionBusy) return;
+        setActionBusy(true);
         try {
             await pledgeService.leavePledge(pledge.id, user.uid);
             await load();
         } catch (e: unknown) {
             setError(getErrorMessage(e, 'Failed to leave pledge'));
+        } finally {
+            setActionBusy(false);
         }
     };
 

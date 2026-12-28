@@ -2,7 +2,7 @@ import { UserStats, StreakData } from '../types/profile';
 import { getTodayDate } from '../lib/storage';
 
 // Returns local YYYY-MM-DD for yesterday using the same calendar as getTodayDate()
-const getYesterdayDate = (): string => {
+export const getYesterdayDate = (): string => {
     const d = new Date();
     d.setDate(d.getDate() - 1);
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -13,7 +13,7 @@ export function calculateStreak(lastChantDate: string | null, currentStreak: num
 
   const todayStr = getTodayDate();
   if (lastChantDate === todayStr) {
-    return currentStreak;
+    return Math.max(1, currentStreak);
   }
 
   const yesterdayStr = getYesterdayDate();
@@ -30,9 +30,15 @@ export function isChantedToday(lastChantDate: string | null): boolean {
 }
 
 export function buildStreakData(stats: UserStats): StreakData {
+  const todayStr = getTodayDate();
+  const yesterdayStr = getYesterdayDate();
+  const isActive =
+    stats.lastChantDate === todayStr || stats.lastChantDate === yesterdayStr;
+  const effectiveCurrentStreak = isActive ? stats.streakDays : 0;
+
   return {
-    currentStreak: stats.streakDays,
-    longestStreak: stats.longestStreak || stats.streakDays, // Fallback if undefined
+    currentStreak: effectiveCurrentStreak,
+    longestStreak: Math.max(stats.longestStreak || 0, stats.streakDays || 0),
     lastChantDate: stats.lastChantDate,
     isChantedToday: isChantedToday(stats.lastChantDate)
   };

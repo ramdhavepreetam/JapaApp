@@ -1,6 +1,6 @@
 import { db } from '../lib/firebase';
 import {
-    collection, doc, getDoc, getDocs, addDoc, updateDoc,
+    collection, doc, getDoc, getDocs, addDoc, setDoc, updateDoc,
     query, orderBy, limit, startAfter, Timestamp,
     onSnapshot, serverTimestamp, Unsubscribe, DocumentSnapshot
 } from 'firebase/firestore';
@@ -31,6 +31,12 @@ export const communityChatApi = {
             isDeleted: false
         };
         if (replyToId) newMessage.replyToId = replyToId;
+
+        if (clientId) {
+            const msgRef = doc(db, 'communities', communityId, 'chat_messages', clientId);
+            await setDoc(msgRef, newMessage);
+            return msgRef.id;
+        }
 
         const docRef = await addDoc(messagesRef, newMessage);
         return docRef.id;
@@ -138,7 +144,8 @@ export const communityChatService = {
 
         await updateDoc(msgRef, {
             isDeleted: true,
-            content: "This message was deleted." // Optional: redact content
+            deletedAt: serverTimestamp(),
+            content: "This message was deleted."
         });
     },
 

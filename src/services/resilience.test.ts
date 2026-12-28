@@ -68,14 +68,14 @@ describe('resilience', () => {
 
         it('should switch to fallbackFn on timeout and persist fallback mode', async () => {
              const primaryFn = vi.fn().mockImplementation(() => {
-                return new Promise((resolve) => setTimeout(() => resolve('slow'), 6000));
+                return new Promise((resolve) => setTimeout(() => resolve('slow'), 15000));
             });
             const fallbackFn = vi.fn().mockResolvedValue('fallback');
             
             const runPromise = runWithFallback(primaryFn, fallbackFn, 'Test Context');
             
-            // Advance past the 5000ms timeout
-            vi.advanceTimersByTime(5100);
+            // Advance past the 12000ms timeout
+            vi.advanceTimersByTime(12100);
             
             const result = await runPromise;
             

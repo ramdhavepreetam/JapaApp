@@ -208,13 +208,38 @@ export const PledgesView: React.FC<PledgesViewProps> = ({ onSelectPledge, onSele
         }
     };
 
-    const toPledge = (mp: typeof myPledges[0]): Pledge => ({
+    const [pledgeDetails, setPledgeDetails] = useState<Record<string, Pledge>>({});
+
+    useEffect(() => {
+        if (myPledges.length === 0) {
+            setPledgeDetails({});
+            return;
+        }
+        let cancelled = false;
+        Promise.all(
+            myPledges.map(mp =>
+                pledgeService.getPledgeById(mp.pledgeId)
+                    .then(p => (p ? [mp.pledgeId, p] as const : null))
+                    .catch(() => null)
+            )
+        ).then(entries => {
+            if (cancelled) return;
+            const map: Record<string, Pledge> = {};
+            entries.forEach(e => {
+                if (e) map[e[0]] = e[1];
+            });
+            setPledgeDetails(map);
+        });
+        return () => { cancelled = true; };
+    }, [myPledges]);
+
+    const toPledge = (mp: typeof myPledges[0]): Pledge => pledgeDetails[mp.pledgeId] || ({
         id: mp.pledgeId,
         title: mp.pledgeTitle,
         description: '',
         targetMalas: mp.pledgeTarget,
         currentMalas: mp.contributedMalas,
-        participants: 0
+        participants: 1
     });
 
     const toPersonalAsPledge = (p: PersonalPledge): Pledge => ({

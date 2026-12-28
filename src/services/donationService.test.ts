@@ -17,66 +17,45 @@ vi.mock('firebase/functions', () => ({
 }));
 
 describe('donationService', () => {
-  let originalOnLine: boolean;
-
   beforeEach(() => {
-    // Save original navigator state
-    originalOnLine = navigator.onLine;
     vi.clearAllMocks();
+    vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(true);
   });
 
   afterEach(() => {
-    // Restore original navigator state
-    Object.defineProperty(navigator, 'onLine', {
-      writable: true,
-      value: originalOnLine
-    });
+    vi.restoreAllMocks();
+    (auth as any).currentUser = null;
     delete (window as any).Razorpay;
   });
 
   it('throws an error if offline', async () => {
-    Object.defineProperty(navigator, 'onLine', {
-      writable: true,
-      value: false
-    });
+    vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
 
     await expect(donationService.createOrder({ amount: 100 }))
       .rejects.toThrow('Offline: Payment flows require live connection.');
   });
 
-  it('throws an error if use is not authenticated', async () => {
-    Object.defineProperty(navigator, 'onLine', {
-      writable: true,
-      value: true
-    });
-    
-    // Auth is already mocked to null
+  it('throws an error if user is not authenticated', async () => {
     await expect(donationService.createOrder({ amount: 100 }))
       .rejects.toThrow('You must be logged in to complete this action.');
   });
 
   it('calls httpsCallable and opens Razorpay checkout on pass', async () => {
-    Object.defineProperty(navigator, 'onLine', {
-      writable: true,
-      value: true
-    });
-
-    // Mock authenticated user
     (auth as any).currentUser = { uid: 'user123', email: 'test@example.com', displayName: 'Test User' };
 
-    // Mock httpsCallable response
     const mockHttpsCallable = vi.fn().mockResolvedValue({
       data: { id: 'order_123', amount: 10000, currency: 'INR' }
     });
     vi.spyOn(functions, 'httpsCallable').mockReturnValue(mockHttpsCallable as any);
 
-    // Mock Razorpay client
     const mockRazorpayOpen = vi.fn();
     const mockRazorpayOn = vi.fn();
-    const mockRazorpayConstructor = vi.fn().mockImplementation(() => ({
-      open: mockRazorpayOpen,
-      on: mockRazorpayOn
-    }));
+    const mockRazorpayConstructor = vi.fn(function () {
+      return {
+        open: mockRazorpayOpen,
+        on: mockRazorpayOn
+      };
+    });
     (window as any).Razorpay = mockRazorpayConstructor;
 
     await donationService.createOrder({ amount: 100 });
@@ -88,8 +67,5 @@ describe('donationService', () => {
     });
     expect(mockRazorpayConstructor).toHaveBeenCalled();
     expect(mockRazorpayOpen).toHaveBeenCalled();
-
-    // Reset auth for other tests
-    (auth as any).currentUser = null;
   });
 });

@@ -20,6 +20,8 @@
     "today": "Today",
     "lifetime": "Lifetime",
     "malas": "malas",
+    "streak": "Streak",
+    "days": "days",
     "online": "Online",
     "offline": "Offline",
     "sessionTotal": "Session: {{malas}} malas",
@@ -177,7 +179,7 @@
     "tapasvi_subtitle": "1,25,000 mantras! You have completed a Purashcharan. Mantra Siddhi begins.",
     "japa_siddha_subtitle": "10 Lakh mantras! You have attained Japa Siddha. The mantra is now part of you.",
     "maha_siddha_subtitle": "1 Crore mantras! Koti Naam Jaap complete. You have crossed into the divine.",
-    "tapToContine": "Tap to continue"
+    "tapToContinue": "Tap to continue"
   },
   "report": {
     "title": "Your Journey",

@@ -1,7 +1,7 @@
 import { db } from '../lib/firebase';
 import {
     collection, doc, getDocs, getDoc, query, where,
-    increment, writeBatch, Timestamp, addDoc, updateDoc, limit, orderBy
+    increment, writeBatch, runTransaction, Timestamp, serverTimestamp, addDoc, updateDoc, limit, orderBy
 } from 'firebase/firestore';
 // Note: limit and orderBy still used by getCommunityPledges
 import { User } from 'firebase/auth';
@@ -40,16 +40,17 @@ const mockService = {
             id: `mock_${Date.now()}`,
             ...pledge,
             currentMalas: 0,
-            participants: 1,
-            creatorId: user.uid
+            participants: 0,
+            creatorId: user.uid,
+            createdAt: Timestamp.now()
         };
 
         pledges.push(newPledge);
         localStorage.setItem(LOCAL_STORAGE_KEY_PLEDGES, JSON.stringify(pledges));
 
-        // Auto-join
+        // Auto-join (increments participants from 0 -> 1)
         await mockService.joinPledge(newPledge, user);
-        return newPledge;
+        return { ...newPledge, participants: 1 };
     },
 
     leavePledge: async (pledgeId: string, userId: string): Promise<void> => {
@@ -114,7 +115,7 @@ const mockService = {
 
     contribute: async (pledgeId: string, userId: string, malas: number): Promise<void> => {
         const storedParts = localStorage.getItem(LOCAL_STORAGE_KEY_PARTICIPANTS);
-        let participants: PledgeParticipant[] = storedParts ? JSON.parse(storedParts) : [];
+        const participants: PledgeParticipant[] = storedParts ? JSON.parse(storedParts) : [];
 
         const partIndex = participants.findIndex(p => p.pledgeId === pledgeId && p.userId === userId);
         if (partIndex !== -1) {
@@ -164,12 +165,21 @@ export const pledgeService = {
                 const newPledgeData = {
                     ...pledge,
                     currentMalas: 0,
-                    participants: 1,
-                    creatorId: user.uid
+                    participants: 0,
+                    creatorId: user.uid,
+                    createdAt: serverTimestamp()
                 };
 
                 const docRef = await addDoc(collection(db, 'pledges'), newPledgeData);
-                const newPledge = { id: docRef.id, ...newPledgeData };
+                const newPledge: Pledge = {
+                    id: docRef.id,
+                    ...pledge,
+                    currentMalas: 0,
+                    participants: 1,
+                    creatorId: user.uid,
+                    createdAt: Timestamp.now()
+                };
+                // Auto-join increments participants from 0 -> 1
                 await pledgeService.joinPledge(newPledge, user);
                 return newPledge;
             },
@@ -185,6 +195,8 @@ export const pledgeService = {
                 if (alreadyJoined) return;
                 const participationId = `${pledge.id}_${user.uid}`;
                 const participationRef = doc(db, 'pledge_participants', participationId);
+                const existing = await getDoc(participationRef);
+                if (existing?.exists?.()) return; // Idempotent against double-clicks
                 const participantData: PledgeParticipant = {
                     id: participationId,
                     pledgeId: pledge.id,
@@ -214,10 +226,12 @@ export const pledgeService = {
                 const participationRef = doc(db, 'pledge_participants', participationId);
                 const pledgeRef = doc(db, 'pledges', pledgeId);
 
-                const batch = writeBatch(db);
-                batch.delete(participationRef);
-                batch.update(pledgeRef, { participants: increment(-1) });
-                await batch.commit();
+                await runTransaction(db, async (transaction) => {
+                    const snap = await transaction.get(participationRef);
+                    if (!snap.exists()) return; // Already left — idempotent
+                    transaction.delete(participationRef);
+                    transaction.update(pledgeRef, { participants: increment(-1) });
+                });
             },
             () => mockService.leavePledge(pledgeId, userId),
             "Leaving Pledge"

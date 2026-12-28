@@ -1,9 +1,9 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
     Box, Typography, TextField, Button, Card, CardHeader, CardContent,
     CardActions, Avatar, IconButton, Switch, FormControlLabel,
-    Menu, MenuItem, Stack, CircularProgress
+    Menu, MenuItem, Stack, CircularProgress, Alert
 } from '@mui/material';
 import { Heart, MoreVertical, Send, Trash2 } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
@@ -25,9 +25,10 @@ export const CommunityFeedTab: React.FC<CommunityFeedTabProps> = ({ communityId,
     const [content, setContent] = useState('');
     const [isAnnouncement, setIsAnnouncement] = useState(false);
     const [sending, setSending] = useState(false);
+    const [postError, setPostError] = useState<string | null>(null);
 
     // Refresh feed
-    const loadPosts = async () => {
+    const loadPosts = useCallback(async () => {
         try {
             const res = await communityFeedService.listPosts(communityId);
             setPosts(res.posts);
@@ -36,27 +37,29 @@ export const CommunityFeedTab: React.FC<CommunityFeedTabProps> = ({ communityId,
         } finally {
             setLoading(false);
         }
-    };
+    }, [communityId]);
 
     useEffect(() => {
         loadPosts();
-    }, [communityId]);
+    }, [loadPosts]);
 
     const handleCreatePost = async () => {
         if (!content.trim() || !user) return;
         setSending(true);
+        setPostError(null);
         try {
             await communityFeedService.createPost(
                 communityId,
                 isAnnouncement ? 'announcement' : 'text',
-                content,
+                content.trim(),
                 { uid: user.uid, displayName: user.displayName || 'User', photoURL: user.photoURL || '' }
             );
             setContent('');
             setIsAnnouncement(false);
             loadPosts(); // Refresh list
-        } catch (e) {
+        } catch (e: any) {
             console.error("Failed to create post", e);
+            setPostError(e?.message || 'Failed to publish post. Please try again.');
         } finally {
             setSending(false);
         }
@@ -113,6 +116,11 @@ export const CommunityFeedTab: React.FC<CommunityFeedTabProps> = ({ communityId,
                                     </Button>
                                 </Box>
                             </Box>
+                            {postError && (
+                                <Alert severity="error" onClose={() => setPostError(null)} sx={{ mt: 1 }}>
+                                    {postError}
+                                </Alert>
+                            )}
                         </Box>
                     </Stack>
                 </Box>
@@ -153,26 +161,43 @@ const PostItem: React.FC<{
 }> = ({ post, currentUserId, isAdmin, onDelete }) => {
     const { t } = useTranslation();
     const [likes, setLikes] = useState(post.likesCount);
-    const [liked, setLiked] = useState(false); // In a real app we'd check if user liked it from subcollection or cache
+    const [liked, setLiked] = useState(false);
+    const [liking, setLiking] = useState(false);
     const [anchorEl, setAnchorEl] = useState<null | HTMLElement>(null);
 
-    // If it's an announcement, styling is different
+    useEffect(() => {
+        setLikes(post.likesCount);
+    }, [post.likesCount]);
+
     const isAnnouncement = post.type === 'announcement';
 
     const handleLike = async () => {
-        if (!currentUserId) return;
-        // Optimistic
+        if (!currentUserId || liking) return;
+        setLiking(true);
         const newLiked = !liked;
         setLiked(newLiked);
-        setLikes(prev => newLiked ? prev + 1 : prev - 1);
+        setLikes(prev => Math.max(0, newLiked ? prev + 1 : prev - 1));
 
         try {
-            await communityFeedService.likePost(post.communityId, post.id, currentUserId);
+            const actualLiked = await communityFeedService.likePost(post.communityId, post.id, currentUserId);
+            setLiked(actualLiked);
         } catch (e) {
-            // Revert
             setLiked(!newLiked);
-            setLikes(prev => newLiked ? prev - 1 : prev + 1);
+            setLikes(prev => Math.max(0, newLiked ? prev - 1 : prev + 1));
+        } finally {
+            setLiking(false);
         }
+    };
+
+    const formatPostTime = () => {
+        const ts = post.createdAt as any;
+        if (!ts) return 'Just now';
+        const d = typeof ts.toDate === 'function'
+            ? ts.toDate()
+            : typeof ts.seconds === 'number'
+                ? new Date(ts.seconds * 1000)
+                : null;
+        return d && !isNaN(d.getTime()) ? formatDistanceToNow(d, { addSuffix: true }) : 'Just now';
     };
 
     const isAuthor = currentUserId === post.author.uid;
@@ -206,7 +231,7 @@ const PostItem: React.FC<{
                     )
                 }
                 title={post.author.displayName}
-                subheader={formatDistanceToNow(post.createdAt.toDate(), { addSuffix: true })}
+                subheader={formatPostTime()}
             />
             <CardContent sx={{ py: 1 }}>
                 <Typography variant="body1" sx={{ whiteSpace: 'pre-wrap' }}>

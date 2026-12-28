@@ -12,8 +12,10 @@ import { AdminUserView } from '../types/admin';
 import { UserRole } from '../types/auth';
 import { formatRelativeTime } from '../utils/formatRelativeTime';
 import { getErrorMessage } from '../utils/getErrorMessage';
+import { useAuth } from '../contexts/AuthContext';
 
 export const AdminUsersTab: React.FC = () => {
+  const { user: currentUser } = useAuth();
   const PAGE_SIZE = 50;
 
   const [users, setUsers] = useState<AdminUserView[]>([]);
@@ -28,8 +30,9 @@ export const AdminUsersTab: React.FC = () => {
   const [page, setPage] = useState(1);
   const [isLastPage, setIsLastPage] = useState(false);
 
-  // Search debounce
+  // Search debounce & sequence guard
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const searchSeqRef = useRef(0);
   const [isSearchMode, setIsSearchMode] = useState(false);
 
   // Dialog State
@@ -75,6 +78,7 @@ export const AdminUsersTab: React.FC = () => {
     if (debounceRef.current) clearTimeout(debounceRef.current);
 
     if (!value.trim()) {
+      searchSeqRef.current += 1;
       // Returning to paginated mode — reset
       setIsSearchMode(false);
       setCursorStack([]);
@@ -85,17 +89,24 @@ export const AdminUsersTab: React.FC = () => {
       return;
     }
 
+    const reqId = ++searchSeqRef.current;
     debounceRef.current = setTimeout(async () => {
       try {
         setLoading(true);
         setIsSearchMode(true);
         setIsLastPage(false);
         const results = await adminService.searchUsers(value.trim());
-        setUsers(results);
+        if (searchSeqRef.current === reqId) {
+          setUsers(results);
+        }
       } catch (err: unknown) {
-        setError(getErrorMessage(err, 'Search failed'));
+        if (searchSeqRef.current === reqId) {
+          setError(getErrorMessage(err, 'Search failed'));
+        }
       } finally {
-        setLoading(false);
+        if (searchSeqRef.current === reqId) {
+          setLoading(false);
+        }
       }
     }, 300);
   };
@@ -189,18 +200,21 @@ export const AdminUsersTab: React.FC = () => {
     }
   };
 
-  // Summary bar computed values
+  // Summary bar computed values (inclusive 7-day local calendar window)
   const sevenDaysAgo = new Date();
+  sevenDaysAgo.setHours(0, 0, 0, 0);
   sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7);
 
   const activeCount = users.filter(u => {
-    if (!u.stats.lastChantDate) return false;
+    if (!u.stats?.lastChantDate) return false;
     return new Date(u.stats.lastChantDate + 'T00:00:00') >= sevenDaysAgo;
   }).length;
 
   const loggedInCount = users.filter(u => {
-    if (!u.lastLoginAt) return false;
-    return u.lastLoginAt.toDate() >= sevenDaysAgo;
+    const ts = u.lastLoginAt as any;
+    if (!ts) return false;
+    const d = typeof ts.toDate === 'function' ? ts.toDate() : (typeof ts.seconds === 'number' ? new Date(ts.seconds * 1000) : null);
+    return d ? d >= sevenDaysAgo : false;
   }).length;
 
   // Full-page fallback only for initial load failures
@@ -278,23 +292,35 @@ export const AdminUsersTab: React.FC = () => {
                   />
                 </TableCell>
                 <TableCell>{user.plan}</TableCell>
-                <TableCell>{user.joinedAt?.toDate().toLocaleDateString()}</TableCell>
+                <TableCell>
+                  {typeof (user.joinedAt as any)?.toDate === 'function'
+                    ? (user.joinedAt as any).toDate().toLocaleDateString()
+                    : typeof (user.joinedAt as any)?.seconds === 'number'
+                      ? new Date((user.joinedAt as any).seconds * 1000).toLocaleDateString()
+                      : '—'}
+                </TableCell>
                 <TableCell>
                   <Typography variant="body2" color={user.lastLoginAt ? 'text.primary' : 'text.disabled'}>
                     {formatRelativeTime(user.lastLoginAt)}
                   </Typography>
                 </TableCell>
                 <TableCell>
-                  <Typography variant="body2" color={user.stats.lastChantDate ? 'text.primary' : 'text.disabled'}>
-                    {formatRelativeTime(user.stats.lastChantDate)}
+                  <Typography variant="body2" color={user.stats?.lastChantDate ? 'text.primary' : 'text.disabled'}>
+                    {formatRelativeTime(user.stats?.lastChantDate)}
                   </Typography>
                 </TableCell>
                 <TableCell align="right">
-                  <Button size="small" onClick={() => handleRoleClick(user)}>Role</Button>
-                  {user.status === 'banned' ? (
-                    <Button size="small" color="success" onClick={() => handleUnbanClick(user)}>Unban</Button>
+                  {user.uid === currentUser?.uid ? (
+                    <Chip size="small" label="You" variant="outlined" />
                   ) : (
-                    <Button size="small" color="error" onClick={() => handleBanClick(user)}>Ban</Button>
+                    <>
+                      <Button size="small" onClick={() => handleRoleClick(user)}>Role</Button>
+                      {user.status === 'banned' ? (
+                        <Button size="small" color="success" onClick={() => handleUnbanClick(user)}>Unban</Button>
+                      ) : (
+                        <Button size="small" color="error" onClick={() => handleBanClick(user)}>Ban</Button>
+                      )}
+                    </>
                   )}
                 </TableCell>
               </TableRow>
@@ -361,7 +387,7 @@ export const AdminUsersTab: React.FC = () => {
               onChange={(e) => setSelectedRole(e.target.value as UserRole)}
             >
               <MenuItem value="user">User</MenuItem>
-              <MenuItem value="community_admin">Community Admin</MenuItem>
+              <MenuItem value="admin">Admin</MenuItem>
               <MenuItem value="superadmin">Superadmin</MenuItem>
             </Select>
           </FormControl>

@@ -36,13 +36,13 @@ export const notificationService = {
         );
     },
 
-    listAnnouncements: async (communityIds: string[], limitCount: number = 20): Promise<Notification[]> => {
+    listAnnouncements: async (communityIds: string[], limitCount: number = 20, uid?: string): Promise<Notification[]> => {
         if (communityIds.length === 0) return [];
         const safeCommunityIds = communityIds.slice(0, 10);
 
         return runWithFallback(
             async () => {
-                const promises = safeCommunityIds.map(cid => {
+                const postPromises = safeCommunityIds.map(cid => {
                     const q = query(
                         collection(db, 'communities', cid, 'posts'),
                         where('type', '==', 'announcement'),
@@ -53,27 +53,47 @@ export const notificationService = {
                     return getDocs(q).then(snap => ({ snap, cid }));
                 });
 
-                const results = await Promise.all(promises);
+                const lastReadMap: Record<string, number> = {};
+                if (uid) {
+                    const memberSnaps = await Promise.all(
+                        safeCommunityIds.map(cid =>
+                            getDoc(doc(db, 'community_members', `${cid}_${uid}`)).then(snap => ({ snap, cid }))
+                        )
+                    );
+                    memberSnaps.forEach(({ snap, cid }) => {
+                        if (snap.exists()) {
+                            const t = snap.data().lastReadAnnouncementsAt;
+                            lastReadMap[cid] = typeof t?.toMillis === 'function' ? t.toMillis() : 0;
+                        }
+                    });
+                }
+
+                const results = await Promise.all(postPromises);
                 const allAnnouncements: Notification[] = [];
 
                 results.forEach(({ snap, cid }) => {
+                    const lastRead = lastReadMap[cid] ?? 0;
                     snap.docs.forEach(d => {
                         const data = d.data();
+                        const createdMs = typeof data.createdAt?.toMillis === 'function' ? data.createdAt.toMillis() : 0;
                         allAnnouncements.push({
                             id: d.id,
                             type: 'announcement',
                             title: data.title || 'Community Announcement',
                             body: data.content,
                             link: `/community/${cid}`,
-                            read: false,
+                            read: uid ? (createdMs > 0 && createdMs <= lastRead) : false,
                             createdAt: data.createdAt,
                             data: { communityId: cid, postId: d.id, ...data }
                         });
                     });
                 });
 
+                const getMillis = (ts: any) =>
+                    typeof ts?.toMillis === 'function' ? ts.toMillis() : (typeof ts?.seconds === 'number' ? ts.seconds * 1000 : 0);
+
                 return allAnnouncements
-                    .sort((a, b) => b.createdAt.toMillis() - a.createdAt.toMillis())
+                    .sort((a, b) => getMillis(b.createdAt) - getMillis(a.createdAt))
                     .slice(0, limitCount);
             },
             async () => [],

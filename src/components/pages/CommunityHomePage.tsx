@@ -4,7 +4,7 @@ import {
     Box, AppBar, Toolbar, IconButton, Typography, Tabs, Tab,
     CircularProgress, Button
 } from '@mui/material';
-import { ArrowLeft, MessageSquare, List as ListIcon, Settings as SettingsIcon, Target, Users, Heart } from 'lucide-react';
+import { ArrowLeft, MessageSquare, List as ListIcon, Settings as SettingsIcon, Target, Users, Heart, LogOut } from 'lucide-react';
 import { communityService } from '../../services/communityService';
 import { Community, UserRole } from '../../types/community';
 import { useAuth } from '../../contexts/AuthContext';
@@ -25,9 +25,10 @@ export const CommunityHomePage: React.FC<CommunityHomePageProps> = ({ communityI
     const { user } = useAuth();
     const [community, setCommunity] = useState<Community | null>(null);
     const [myRole, setMyRole] = useState<UserRole | undefined>(undefined);
+    const [isBanned, setIsBanned] = useState(false);
     const [tab, setTab] = useState(0); // 0: Feed, 1: Chat, 2: Chant, 3: Pledges, 4: Members, 5: Settings
 
-    // Re-fetch community data (called after japa save to update totals)
+    // Re-fetch community data (called after japa save / member / settings updates)
     const refreshCommunity = async () => {
         try {
             const c = await communityService.getCommunity(communityId);
@@ -40,6 +41,9 @@ export const CommunityHomePage: React.FC<CommunityHomePageProps> = ({ communityI
 
     useEffect(() => {
         let isMounted = true;
+        setLoading(true);
+        setMyRole(undefined);
+        setIsBanned(false);
         const load = async () => {
             try {
                 const c = await communityService.getCommunity(communityId);
@@ -47,8 +51,12 @@ export const CommunityHomePage: React.FC<CommunityHomePageProps> = ({ communityI
 
                 if (user) {
                     const member = await communityService.getCommunityMember(communityId, user.uid);
-                    if (member && member.status === 'active' && isMounted) {
-                        setMyRole(member.role);
+                    if (isMounted) {
+                        if (member && member.status === 'active') {
+                            setMyRole(member.role);
+                        } else if (member && member.status === 'banned') {
+                            setIsBanned(true);
+                        }
                     }
                 }
             } catch (e) {
@@ -61,14 +69,54 @@ export const CommunityHomePage: React.FC<CommunityHomePageProps> = ({ communityI
         return () => { isMounted = false; };
     }, [communityId, user]);
 
-    if (loading || !community) {
+    const isAdmin = myRole === 'admin' || myRole === 'owner';
+
+    useEffect(() => {
+        if (tab === 5 && !isAdmin) {
+            setTab(0);
+        }
+    }, [tab, isAdmin]);
+
+    const handleLeaveCommunity = async () => {
+        if (!user || !community || myRole === 'owner') return;
+        if (!window.confirm(`Leave "${community.name}"?`)) return;
+        try {
+            await communityService.leaveCommunity(community.id, user.uid);
+            setMyRole(undefined);
+            onBack();
+        } catch (e: any) {
+            alert(e?.message || 'Failed to leave community');
+        }
+    };
+
+    if (loading) {
         return (
             <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', height: '100%' }}>
                 <CircularProgress />
             </Box>
         );
     }
-    const isAdmin = myRole === 'admin' || myRole === 'owner';
+
+    if (!community) {
+        return (
+            <Box sx={{ height: '100%', display: 'flex', flexDirection: 'column', bgcolor: 'background.default' }}>
+                <AppBar position="sticky" color="default" elevation={0}>
+                    <Toolbar>
+                        <IconButton edge="start" onClick={onBack} sx={{ mr: 1 }}>
+                            <ArrowLeft />
+                        </IconButton>
+                        <Typography variant="h6">Community</Typography>
+                    </Toolbar>
+                </AppBar>
+                <Box sx={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', p: 4, textAlign: 'center', gap: 2 }}>
+                    <Typography variant="h6" color="text.secondary">
+                        Community not found or could not be loaded.
+                    </Typography>
+                    <Button variant="outlined" onClick={onBack}>Go Back</Button>
+                </Box>
+            </Box>
+        );
+    }
 
     const handleJoin = async () => {
         if (!community) return;
@@ -154,15 +202,21 @@ export const CommunityHomePage: React.FC<CommunityHomePageProps> = ({ communityI
                         </Box>
                     </Box>
 
-                    <Button
-                        variant="contained"
-                        size="large"
-                        fullWidth
-                        sx={{ borderRadius: 8, height: 56, maxWidth: 300, fontSize: '1.1rem' }}
-                        onClick={handleJoin}
-                    >
-                        {community.requiresApproval || community.isPrivate ? t('communities.requestToJoin') : t('communities.join')}
-                    </Button>
+                    {isBanned ? (
+                        <Typography color="error" fontWeight="bold">
+                            You have been banned from this community.
+                        </Typography>
+                    ) : (
+                        <Button
+                            variant="contained"
+                            size="large"
+                            fullWidth
+                            sx={{ borderRadius: 8, height: 56, maxWidth: 300, fontSize: '1.1rem' }}
+                            onClick={handleJoin}
+                        >
+                            {community.requiresApproval || community.isPrivate ? t('communities.requestToJoin') : t('communities.join')}
+                        </Button>
+                    )}
                 </Box>
             </Box>
         );
@@ -184,6 +238,17 @@ export const CommunityHomePage: React.FC<CommunityHomePageProps> = ({ communityI
                             {community.membersCount} {t('communities.members')}
                         </Typography>
                     </Box>
+                    {myRole !== 'owner' && (
+                        <IconButton
+                            edge="end"
+                            color="error"
+                            aria-label="Leave community"
+                            onClick={handleLeaveCommunity}
+                            size="small"
+                        >
+                            <LogOut size={18} />
+                        </IconButton>
+                    )}
                 </Toolbar>
                 <Tabs
                     value={tab}
@@ -212,8 +277,8 @@ export const CommunityHomePage: React.FC<CommunityHomePageProps> = ({ communityI
                     />
                 )}
                 {tab === 3 && <CommunityPledgesTab communityId={communityId} currentUserRole={myRole} />}
-                {tab === 4 && <CommunityMembersTab communityId={communityId} currentUserRole={myRole} />}
-                {tab === 5 && isAdmin && <CommunitySettingsTab communityId={communityId} currentUserRole={myRole} />}
+                {tab === 4 && <CommunityMembersTab communityId={communityId} currentUserRole={myRole} onCommunityUpdated={refreshCommunity} />}
+                {tab === 5 && isAdmin && <CommunitySettingsTab communityId={communityId} currentUserRole={myRole} onCommunityUpdated={refreshCommunity} />}
             </Box>
         </Box>
     );

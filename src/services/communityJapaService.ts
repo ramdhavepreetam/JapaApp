@@ -7,6 +7,7 @@ import { JapaEntry } from '../types/community';
 import { runWithFallback } from './resilience';
 import { localStore } from './localStore';
 import { calculateStreak } from './streakUtils';
+import { getTodayDate } from '../lib/storage';
 import { track } from '../lib/analytics';
 
 // Raw Firebase Implementation (Exported for SyncService)
@@ -33,8 +34,11 @@ export const communityJapaApi = {
             const memberSnap = await transaction.get(memberRef);
 
             // 2. ALL Writes Second
+            // Always set `uid` alongside `userId` to satisfy firestore.rules
+            // (`request.resource.data.uid == request.auth.uid`).
             transaction.set(entryRef, {
                 ...entry,
+                uid: entry.userId,
                 timestamp: serverTimestamp()
             });
 
@@ -54,22 +58,22 @@ export const communityJapaApi = {
                 });
             }
 
-            // Update User Global Stats
-            // BUG FIX #2: transaction.update() fails with NOT_FOUND if the user doc
-            // doesn't exist yet (new users). Use set+merge to handle both cases atomically.
-            const today = new Date().toISOString().split('T')[0];
+            // Update User Global Stats using local calendar date so streaks match streakUtils
+            const today = getTodayDate();
             let newStreak = 1;
 
             if (userSnap.exists()) {
                 const userData = userSnap.data();
                 const currentStats = userData.stats || {};
                 newStreak = calculateStreak(currentStats.lastChantDate || null, currentStats.streakDays || 0);
+                const newLongestStreak = Math.max(currentStats.longestStreak || 0, newStreak);
                 // Existing user: safe to use update with increment
                 transaction.update(userRef, {
                     'stats.totalMalas': increment(entry.malas),
                     'stats.totalMantras': increment(entry.mantras),
                     'stats.lastChantDate': today,
-                    'stats.streakDays': newStreak
+                    'stats.streakDays': newStreak,
+                    'stats.longestStreak': newLongestStreak
                 });
             } else {
                 // New user: doc doesn't exist yet — use set+merge to create it
@@ -79,6 +83,7 @@ export const communityJapaApi = {
                         totalMalas: entry.malas,
                         totalMantras: entry.mantras,
                         streakDays: 1,
+                        longestStreak: 1,
                         lastChantDate: today
                     }
                 }, { merge: true });
@@ -93,7 +98,9 @@ export const communityJapaService = {
      * Submit a Japa Entry with Idempotency and Aggregation
      */
     submitJapaEntry: async (communityId: string, entry: JapaEntry): Promise<void> => {
-        if (entry.malas <= 0) throw new Error("Mala count must be a positive number.");
+        if (entry.malas < 0 || (entry.malas === 0 && entry.mantras <= 0)) {
+            throw new Error("Mala count must be a positive number.");
+        }
         if (entry.malas > 10000) throw new Error("Please enter a valid mala count (max 10,000 per entry).");
         return runWithFallback(
             async () => {

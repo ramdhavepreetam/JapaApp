@@ -10,9 +10,10 @@ import { communityService, generateInviteCode } from '../../services/communitySe
 interface CommunitySettingsTabProps {
     communityId: string;
     currentUserRole?: UserRole;
+    onCommunityUpdated?: () => void;
 }
 
-export const CommunitySettingsTab: React.FC<CommunitySettingsTabProps> = ({ communityId, currentUserRole }) => {
+export const CommunitySettingsTab: React.FC<CommunitySettingsTabProps> = ({ communityId, currentUserRole, onCommunityUpdated }) => {
     const [community, setCommunity] = useState<Community | null>(null);
     const [loading, setLoading] = useState(true);
     const [saving, setSaving] = useState(false);
@@ -35,41 +36,41 @@ export const CommunitySettingsTab: React.FC<CommunitySettingsTabProps> = ({ comm
     const isAdmin = currentUserRole === 'admin' || currentUserRole === 'owner';
 
     useEffect(() => {
+        let isMounted = true;
+        setLoading(true);
         communityService.getCommunity(communityId).then(c => {
+            if (!isMounted) return;
             if (c) {
                 setCommunity(c);
                 setFormData({
                     description: c.description,
                     isPrivate: c.isPrivate,
                     requiresApproval: c.requiresApproval,
-                    // If fields don't exist in type, this might error if I add them blindly.
-                    // The user prompt asked to add `chatEnabled`, `feedEnabled`.
-                    // I need to verify if the Type supports it.
-                    // The type definition I saw EARLIER (step 11) DID NOT have chatEnabled/feedEnabled.
-                    // So I need to Update the TYPE or store them in a "settings" map?
-                    // I will Assume they are top level fields I need to add to the TYPE definition as well.
                     inviteCode: c.inviteCode
                 });
             }
             setLoading(false);
+        }).catch(err => {
+            console.error('Failed to load community settings', err);
+            if (isMounted) {
+                setMessage({ type: 'error', text: 'Failed to load community settings.' });
+                setLoading(false);
+            }
         });
+        return () => { isMounted = false; };
     }, [communityId]);
 
     const handleSave = async () => {
         if (!community) return;
         setSaving(true);
         try {
-            // Need to cast or update type
             await communityService.updateCommunity(communityId, {
-                description: formData.description,
+                description: formData.description.trim(),
                 isPrivate: formData.isPrivate,
                 requiresApproval: formData.requiresApproval,
-                // @ts-ignore: Adding new fields
-                chatEnabled: (formData as any).chatEnabled,
-                // @ts-ignore
-                feedEnabled: (formData as any).feedEnabled
             });
             setMessage({ type: 'success', text: 'Settings updated successfully.' });
+            onCommunityUpdated?.();
         } catch (e) {
             console.error(e);
             setMessage({ type: 'error', text: 'Failed to save settings.' });
@@ -79,7 +80,8 @@ export const CommunitySettingsTab: React.FC<CommunitySettingsTabProps> = ({ comm
     };
 
     const handleRegenerateCode = async () => {
-        if (!community) return;
+        if (!community || saving) return;
+        if (!window.confirm('Regenerate invite code? The previous code will immediately stop working.')) return;
         setSaving(true);
         try {
             const newCode = generateInviteCode();
@@ -88,6 +90,7 @@ export const CommunitySettingsTab: React.FC<CommunitySettingsTabProps> = ({ comm
             });
             setFormData(prev => ({ ...prev, inviteCode: newCode }));
             setMessage({ type: 'success', text: 'Invite code regenerated.' });
+            onCommunityUpdated?.();
         } catch (e) {
             setMessage({ type: 'error', text: 'Failed to regenerate code.' });
         } finally {
@@ -95,10 +98,13 @@ export const CommunitySettingsTab: React.FC<CommunitySettingsTabProps> = ({ comm
         }
     };
 
-    const copyToClipboard = () => {
-        if (formData.inviteCode) {
-            navigator.clipboard.writeText(formData.inviteCode);
+    const copyToClipboard = async () => {
+        if (!formData.inviteCode) return;
+        try {
+            await navigator.clipboard.writeText(formData.inviteCode);
             setMessage({ type: 'success', text: 'Copied to clipboard!' });
+        } catch {
+            setMessage({ type: 'error', text: 'Could not copy to clipboard.' });
         }
     };
 
@@ -173,7 +179,7 @@ export const CommunitySettingsTab: React.FC<CommunitySettingsTabProps> = ({ comm
                         <IconButton size="small" onClick={copyToClipboard} color="primary">
                             <Copy size={18} />
                         </IconButton>
-                        <IconButton size="small" onClick={handleRegenerateCode} color="error" title="Regenerate Code">
+                        <IconButton size="small" onClick={handleRegenerateCode} disabled={saving} color="error" title="Regenerate Code">
                             <RefreshCw size={18} />
                         </IconButton>
                     </Box>

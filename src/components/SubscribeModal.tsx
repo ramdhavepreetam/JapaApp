@@ -60,16 +60,19 @@ export const SubscribeModal: React.FC<SubscribeModalProps> = ({ open, onClose })
 
     try {
       await donationService.createOrder({
-        amount: price * 100,
+        amount: Math.round(price * 100),
         isSubscription: true,
         planId,
         onSuccess: () => {
           setLoading(null);
           onClose();
         },
+        onDismiss: () => {
+          setLoading(null);
+        },
         onError: (err: any) => {
           setLoading(null);
-          setError(err.description || 'Subscription failed. Please try again.');
+          setError(err?.description || err?.message || 'Subscription failed. Please try again.');
         }
       });
     } catch (err: any) {
@@ -94,9 +97,9 @@ export const SubscribeModal: React.FC<SubscribeModalProps> = ({ open, onClose })
 
         <Grid container spacing={3} sx={{ mt: 1 }}>
           {plans.map((plan) => {
-            const GridItem = Grid as any;
+            const isCurrentPlan = (authUser?.plan || 'free') === plan.id;
             return (
-              <GridItem item xs={12} md={4} key={plan.id}>
+              <Grid size={{ xs: 12, md: 4 }} key={plan.id}>
                 <Paper
                   elevation={plan.popular ? 8 : 2}
                   sx={{
@@ -146,7 +149,7 @@ export const SubscribeModal: React.FC<SubscribeModalProps> = ({ open, onClose })
                     variant={plan.popular ? 'contained' : 'outlined'}
                     fullWidth
                     size="large"
-                    disabled={!!loading || !authUser}
+                    disabled={!!loading || isCurrentPlan || (plan.price > 0 && !authUser)}
                     onClick={() => handleSubscribe(plan.id, plan.price)}
                     sx={{
                       bgcolor: plan.popular ? plan.color : undefined,
@@ -158,10 +161,14 @@ export const SubscribeModal: React.FC<SubscribeModalProps> = ({ open, onClose })
                       }
                     }}
                   >
-                    {loading === plan.id ? <CircularProgress size={24} color="inherit" /> : 'Choose Plan'}
+                    {loading === plan.id
+                      ? <CircularProgress size={24} color="inherit" />
+                      : isCurrentPlan
+                        ? 'Current Plan'
+                        : 'Choose Plan'}
                   </Button>
                 </Paper>
-              </GridItem>
+              </Grid>
             );
           })}
         </Grid>

@@ -63,6 +63,7 @@ export const AdminFeedbackTab: React.FC = () => {
   };
 
   const handleStatusChange = async (id: string, status: FeedbackStatus) => {
+    setError('');
     try {
       await feedbackService.updateStatus(id, status);
       if (status === 'resolved') {
@@ -71,7 +72,7 @@ export const AdminFeedbackTab: React.FC = () => {
         setItems(prev => prev.map(item => item.id === id ? { ...item, status } : item));
       }
     } catch {
-      // silent — non-critical
+      setError('Failed to update feedback status.');
     }
   };
 
@@ -79,7 +80,7 @@ export const AdminFeedbackTab: React.FC = () => {
     return <Box sx={{ display: 'flex', justifyContent: 'center', p: 4 }}><CircularProgress /></Box>;
   }
 
-  if (error) {
+  if (error && items.length === 0) {
     return <Alert severity="error">{error}</Alert>;
   }
 
@@ -93,6 +94,9 @@ export const AdminFeedbackTab: React.FC = () => {
 
   return (
     <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+      {error && (
+        <Alert severity="error" onClose={() => setError('')}>{error}</Alert>
+      )}
       <Typography variant="caption" color="text.secondary">
         {items.length} open submission{items.length !== 1 ? 's' : ''}
       </Typography>

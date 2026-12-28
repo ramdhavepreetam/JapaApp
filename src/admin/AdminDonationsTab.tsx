@@ -43,7 +43,7 @@ export const AdminDonationsTab: React.FC = () => {
       setError(null);
     } catch (err: any) {
       console.error('Error fetching donations:', err);
-      setError('Failed to load donations. You might be offline.');
+      setError(err?.message || 'Failed to load donations.');
     } finally {
       setLoading(false);
     }

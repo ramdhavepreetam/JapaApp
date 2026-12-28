@@ -10,14 +10,24 @@ service cloud.firestore {
     }
 
     function isOwner(userId) {
-      return request.auth.uid == userId;
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isNotBanned() {
+      let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      return !exists(userPath) || get(userPath).data.get('status', 'active') != 'banned';
+    }
+
+    function isActiveUser() {
+      return isAuthenticated() && isNotBanned();
     }
 
     // Check if the user is a member of the community (active status)
     function isCommunityMember(communityId) {
       let memberId = communityId + "_" + request.auth.uid;
       let memberPath = /databases/$(database)/documents/community_members/$(memberId);
-      return exists(memberPath) &&
+      return isActiveUser() &&
+             exists(memberPath) &&
              get(memberPath).data.status == 'active';
     }
 
@@ -25,10 +35,10 @@ service cloud.firestore {
     function hasCommunityRole(communityId, roles) {
       let memberId = communityId + "_" + request.auth.uid;
       let memberPath = /databases/$(database)/documents/community_members/$(memberId);
-      let memberData = get(memberPath).data;
-      return exists(memberPath) &&
-             memberData.status == 'active' &&
-             memberData.role in roles;
+      return isActiveUser() &&
+             exists(memberPath) &&
+             get(memberPath).data.status == 'active' &&
+             get(memberPath).data.role in roles;
     }
 
     function isCommunityAdmin(communityId) {
@@ -40,176 +50,250 @@ service cloud.firestore {
     }
 
     // Check if the current user has superadmin or admin role at the app level.
-    // Used to gate admin panel operations (ban user, assign role, feature community, etc.)
     function isAppAdmin() {
       let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
       return isAuthenticated() &&
              exists(userPath) &&
-             get(userPath).data.role in ['superadmin', 'admin'];
+             get(userPath).data.get('role', 'user') in ['superadmin', 'admin'] &&
+             get(userPath).data.get('status', 'active') != 'banned';
+    }
+
+    function isSuperAdmin() {
+      let userPath = /databases/$(database)/documents/users/$(request.auth.uid);
+      return isAuthenticated() &&
+             exists(userPath) &&
+             get(userPath).data.get('role', 'user') == 'superadmin' &&
+             get(userPath).data.get('status', 'active') != 'banned';
+    }
+
+    function isPledgeManager(pledgeId) {
+      let pledgePath = /databases/$(database)/documents/pledges/$(pledgeId);
+      return exists(pledgePath) && (
+        get(pledgePath).data.creatorId == request.auth.uid ||
+        (get(pledgePath).data.get('communityId', null) != null &&
+         isCommunityAdmin(get(pledgePath).data.communityId))
+      );
     }
 
     // --- User Collection ---
 
-    // Privileged fields (role, status, plan) can only be written via Admin SDK
-    // (Cloud Functions). Client writes to these fields are explicitly denied.
+    // Privileged fields (role, status, plan, planExpiresAt) are protected from
+    // self-modification. Only superadmins may change roles.
     match /users/{userId} {
-      allow read: if isAuthenticated();
+      // Restrict reads to the user themselves and app admins (prevents PII/email scraping)
+      allow read: if isOwner(userId) || isAppAdmin();
 
       // Users can create their own profile doc but cannot set privileged fields
       allow create: if isOwner(userId) &&
-                    !request.resource.data.keys().hasAny(['role', 'status', 'plan']);
+                    !request.resource.data.keys().hasAny(['role', 'status', 'plan', 'planExpiresAt']);
 
-      // Users can update their own profile but cannot modify privileged fields.
-      // App-level admins (superadmin/admin role) can update any field, including
-      // privileged ones (role, status, plan) — required for banUser/assignRole operations.
+      // Users can update their own profile (if not banned) without touching privileged fields.
+      // App admins can update non-role fields; only superadmins can modify roles.
       allow update: if (isOwner(userId) &&
+                        isNotBanned() &&
                         !request.resource.data.diff(resource.data)
-                          .affectedKeys().hasAny(['role', 'status', 'plan'])) ||
-                    isAppAdmin();
+                          .affectedKeys().hasAny(['role', 'status', 'plan', 'planExpiresAt'])) ||
+                    isSuperAdmin() ||
+                    (isAppAdmin() &&
+                     !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role']) &&
+                     resource.data.get('role', 'user') != 'superadmin');
 
       // Profile deletion is handled server-side only
       allow delete: if false;
 
-      // Notifications: Read-only for the user, write restricted (System/Admin SDK only)
+      // Notifications: User can read and mark read; creation/deletion is Admin SDK only
       match /notifications/{notificationId} {
         allow read: if isOwner(userId);
-        allow write: if false;
+        allow update: if isOwner(userId) &&
+                      isNotBanned() &&
+                      request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+        allow create, delete: if false;
       }
     }
 
     // --- Community Members Collection (Root Level) ---
     // ID Format: communityId_userId
     match /community_members/{memberId} {
-        // Read: Members can see other members of the SAME community.
-        // But since we don't strictly know communityId from memberId wildcard easily in a single check without parsing,
-        // we rely on the resource data `communityId`.
-        // A user can read a member doc IF:
-        // 1. They are reading their OWN doc
-        // 2. They are a member of the community referred to by this doc
-        
-        allow read: if isAuthenticated() &&
+      allow read: if isAuthenticated() &&
+                  (
+                    resource == null ||
+                    resource.data.uid == request.auth.uid ||
+                    isCommunityMember(resource.data.communityId) ||
+                    isAppAdmin()
+                  );
+
+      // Create:
+      // 1. Creator adding themselves as 'owner' in the same batch that creates a new community
+      // 2. Self-joining an existing community as 'member' (respects requiresApproval on public comms)
+      // 3. Community admin approving a join request for another user as 'member'
+      allow create: if isActiveUser() &&
+                    memberId == request.resource.data.communityId + "_" + request.resource.data.uid &&
+                    request.resource.data.status == 'active' &&
                     (
-                      resource == null ||
-                      resource.data.uid == request.auth.uid ||
-                      isCommunityMember(resource.data.communityId)
+                      (
+                        request.resource.data.uid == request.auth.uid &&
+                        request.resource.data.role == 'owner' &&
+                        !exists(/databases/$(database)/documents/communities/$(request.resource.data.communityId)) &&
+                        getAfter(/databases/$(database)/documents/communities/$(request.resource.data.communityId)).data.creatorId == request.auth.uid
+                      ) ||
+                      (
+                        request.resource.data.uid == request.auth.uid &&
+                        request.resource.data.role == 'member' &&
+                        exists(/databases/$(database)/documents/communities/$(request.resource.data.communityId)) &&
+                        (
+                          get(/databases/$(database)/documents/communities/$(request.resource.data.communityId)).data.get('requiresApproval', false) == false ||
+                          get(/databases/$(database)/documents/communities/$(request.resource.data.communityId)).data.get('isPrivate', false) == true
+                        )
+                      ) ||
+                      (
+                        isCommunityAdmin(request.resource.data.communityId) &&
+                        request.resource.data.role == 'member'
+                      )
                     );
 
-        // Create/Join:
-        // User creates their own membership doc (Requesting to join or joining public)
-        allow create: if isAuthenticated() &&
-                      request.resource.data.uid == request.auth.uid &&
-                      // Ensure ID matches format constraint if possible, or just rely on data integrity
-                      memberId == request.resource.data.communityId + "_" + request.auth.uid;
-
-        // Update:
-        // 1. Admins of the community can update roles/status
-        // 2. User can update their own status (leave) but NOT role
-        // BUG FIX #3: totalMalas and totalMantras must be included in the allowed self-update
-        // keys so that the communityJapaService transaction can update member contribution
-        // totals. Without this, every japa entry transaction is blocked → permission-denied.
-        allow update: if isAuthenticated() &&
+      // Update:
+      // 1. Owner can manage any member in their community
+      // 2. Admin can manage non-owner members and cannot promote anyone to 'owner'
+      // 3. Self-update (ONLY if not currently banned):
+      //    - Cannot change role/uid/communityId
+      //    - Status can only be set to 'left' (or back to 'active' if currently 'left')
+      //    - totalMalas / totalMantras can only increase monotonically
+      allow update: if isActiveUser() &&
+                    (
+                      isCommunityOwner(resource.data.communityId) ||
                       (
-                        isCommunityAdmin(resource.data.communityId) ||
+                        isCommunityAdmin(resource.data.communityId) &&
+                        resource.data.role != 'owner' &&
+                        request.resource.data.role != 'owner'
+                      ) ||
+                      (
+                        resource.data.uid == request.auth.uid &&
+                        resource.data.status != 'banned' &&
+                        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                          'status', 'lastReadAnnouncementsAt', 'lastReadChatAt',
+                          'notificationPrefs', 'totalMalas', 'totalMantras',
+                          'displayName', 'photoURL', 'joinedAt'
+                        ]) &&
                         (
-                           resource.data.uid == request.auth.uid &&
-                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'lastReadAnnouncementsAt', 'lastReadChatAt', 'notificationPrefs', 'totalMalas', 'totalMantras'])
-                        )
-                      );
-                      
-        allow delete: if isAuthenticated() && isCommunityOwner(resource.data.communityId);
+                          request.resource.data.status == resource.data.status ||
+                          request.resource.data.status == 'left' ||
+                          (resource.data.status == 'left' && request.resource.data.status == 'active')
+                        ) &&
+                        request.resource.data.get('totalMalas', 0) >= resource.data.get('totalMalas', 0) &&
+                        request.resource.data.get('totalMantras', 0) >= resource.data.get('totalMantras', 0)
+                      )
+                    );
+
+      // Owner can remove anyone; admin can remove regular members; app admin can clean up
+      allow delete: if isActiveUser() && (
+                      isCommunityOwner(resource.data.communityId) ||
+                      (isCommunityAdmin(resource.data.communityId) && resource.data.role == 'member') ||
+                      isAppAdmin()
+                    );
     }
 
     // --- Communities Collection ---
 
     match /communities/{communityId} {
-      // Read: Any authenticated user can read community documents.
-      // Private communities are hidden from discovery lists by client-side query filters
-      // (discoverCommunities uses where('isPrivate', '==', false)), but the documents
-      // themselves must be readable so that invite-code lookups can work:
-      // joinWithInviteCode queries where('inviteCode', '==', code) and the matched doc
-      // may be a private community the user is not yet a member of. If we restrict reads
-      // here Firestore rejects the entire query with permission-denied, which cascades
-      // into offline-fallback mode for the rest of the session.
+      // Readable by any authenticated user so invite-code lookups on private communities work.
       allow read: if isAuthenticated();
-      
-      // Create: Any authenticated user can create a community
-      allow create: if isAuthenticated();
-      
+
+      // Any active user can create a community as its creator (cannot self-feature)
+      allow create: if isActiveUser() &&
+                    request.resource.data.creatorId == request.auth.uid &&
+                    request.resource.data.get('featured', false) == false;
+
       // Update:
-      // 1. Admin/Owner can update settings.
-      // 2. Active members can bump totalMalas/totalMantras — needed when
-      //    communityJapaService submits a japa entry.
-      // 3. Any authenticated user may adjust membersCount by exactly +-1 —
-      //    needed for join/leave/approve/remove/ban, all of which happen
-      //    before or after the caller's own membership doc is created/updated,
-      //    so we can't require membership here. Bounding the delta to +-1
-      //    prevents a non-member from setting membersCount to an arbitrary value.
-      allow update: if isCommunityAdmin(communityId) ||
+      // 1. App admins can update any field (e.g. feature/unfeature)
+      // 2. Community admin/owner can update settings (cannot forge featured/creatorId)
+      // 3. Active members can monotonically increase totalMalas/totalMantras
+      // 4. Active users can adjust membersCount by exactly +-1 (never below 0)
+      allow update: if isAppAdmin() ||
                     (
-                      isCommunityMember(communityId) &&
-                      request.resource.data.diff(resource.data).affectedKeys().hasOnly(['totalMalas', 'totalMantras'])
+                      isCommunityAdmin(communityId) &&
+                      !request.resource.data.diff(resource.data).affectedKeys().hasAny(['featured', 'creatorId'])
                     ) ||
                     (
-                      isAuthenticated() &&
+                      isCommunityMember(communityId) &&
+                      request.resource.data.diff(resource.data).affectedKeys().hasOnly(['totalMalas', 'totalMantras']) &&
+                      request.resource.data.get('totalMalas', 0) >= resource.data.get('totalMalas', 0) &&
+                      request.resource.data.get('totalMantras', 0) >= resource.data.get('totalMantras', 0)
+                    ) ||
+                    (
+                      isActiveUser() &&
                       request.resource.data.diff(resource.data).affectedKeys().hasOnly(['membersCount']) &&
+                      request.resource.data.membersCount >= 0 &&
                       (
                         request.resource.data.membersCount == resource.data.membersCount + 1 ||
                         request.resource.data.membersCount == resource.data.membersCount - 1
                       )
                     );
-      
-      // Delete: Only Owner
-      allow delete: if isCommunityOwner(communityId);
+
+      // Owner or App Admin can delete
+      allow delete: if isCommunityOwner(communityId) || isAppAdmin();
 
       // --- Posts Subcollection ---
       match /posts/{postId} {
-        // Read: Active members
-        allow read: if isCommunityMember(communityId);
-        
-        // Create: Active members. 
+        allow read: if isCommunityMember(communityId) || isAppAdmin();
+
         allow create: if isCommunityMember(communityId) &&
                       (request.resource.data.type == 'announcement' ? isCommunityAdmin(communityId) : true) &&
                       request.resource.data.authorId == request.auth.uid;
 
-        // Update: 
-        allow update: if isCommunityMember(communityId) && 
+        allow update: if isCommunityMember(communityId) &&
                       (
-                        (resource.data.authorId == request.auth.uid) || 
-                        isCommunityAdmin(communityId)
+                        isCommunityAdmin(communityId) ||
+                        (
+                          resource.data.authorId == request.auth.uid &&
+                          request.resource.data.authorId == resource.data.authorId &&
+                          (request.resource.data.type == resource.data.type || request.resource.data.type != 'announcement')
+                        ) ||
+                        (
+                          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likesCount']) &&
+                          request.resource.data.likesCount >= 0 &&
+                          (
+                            request.resource.data.likesCount == resource.data.likesCount + 1 ||
+                            request.resource.data.likesCount == resource.data.likesCount - 1
+                          )
+                        )
                       );
+
+        // Post Likes Subcollection (keyed by uid)
+        match /likes/{likeId} {
+          allow read: if isCommunityMember(communityId);
+          allow create, delete: if isCommunityMember(communityId) && likeId == request.auth.uid;
+        }
       }
 
       // --- Chat Subcollection ---
-      // --- Chat Subcollection ---
       match /chat_messages/{messageId} {
-        allow read: if isCommunityMember(communityId);
-        
-        allow create: if isCommunityMember(communityId) && 
+        allow read: if isCommunityMember(communityId) || isAppAdmin();
+
+        allow create: if isCommunityMember(communityId) &&
                       request.resource.data.senderId == request.auth.uid;
-                      
-        // Update: Soft-delete only
+
+        // Soft-delete only
         allow update: if isCommunityMember(communityId) &&
-                      (
-                        (resource.data.senderId == request.auth.uid) || 
-                        isCommunityAdmin(communityId)
-                      );
+                      (resource.data.senderId == request.auth.uid || isCommunityAdmin(communityId)) &&
+                      request.resource.data.isDeleted == true &&
+                      request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isDeleted', 'deletedAt', 'content']);
       }
 
       // --- Japa Entries Subcollection ---
       match /japa_entries/{entryId} {
-        allow read: if isCommunityMember(communityId);
+        allow read: if isCommunityMember(communityId) || isAppAdmin();
 
-        // Create: Immutable
+        // Immutable write-once; accepts uid (preferred) or legacy userId during client rollout
         allow create: if isCommunityMember(communityId) &&
-                      request.resource.data.uid == request.auth.uid;
+                      (
+                        request.resource.data.get('uid', '') == request.auth.uid ||
+                        request.resource.data.get('userId', '') == request.auth.uid
+                      );
 
-        // Immutable
         allow update, delete: if false;
       }
 
       // --- Japa Entry Reactions Subcollection ---
-      // Stored separately because japa_entries are write-once/immutable.
-      // Each doc keyed by entryId holds per-reaction counts + reactors map.
       match /japa_entry_reactions/{entryId} {
         allow read: if isCommunityMember(communityId);
         allow create, update: if isCommunityMember(communityId);
@@ -217,115 +301,148 @@ service cloud.firestore {
     }
 
     // --- Pledges Collection (Community-scoped) ---
-    // Personal pledges are in users/{uid}/pledges — see below.
     match /pledges/{pledgeId} {
-        // Public pledges are readable by any authenticated user (including anonymous).
-        // Guests sign in anonymously before reading — this covers the QR code flow.
-        // Non-public pledges require community membership.
-        allow read: if (isAuthenticated() && resource.data.isPublic == true) ||
-                       (isAuthenticated() && (
-                         resource.data.communityId == null ||
-                         isCommunityMember(resource.data.communityId)
-                       ));
-        // Only community admins/owners may create pledges (prevents pledge sprawl).
-        allow create: if isAuthenticated() &&
-          request.resource.data.communityId != null &&
-          isCommunityAdmin(request.resource.data.communityId);
-        // Any authenticated user may increment currentMalas (contribute) or participants
-        // (join/leave), but never both in the same write — the real client only ever
-        // touches one or the other. Bounds prevent a non-creator from setting these to
-        // an arbitrary value: currentMalas may only increase (blocks zeroing/shrinking
-        // someone else's pledge progress); participants may only move by exactly +-1.
-        allow update: if isAuthenticated() &&
+      allow read: if isAppAdmin() ||
+                     (isAuthenticated() && resource.data.get('isPublic', false) == true) ||
+                     (isAuthenticated() && (
+                       resource.data.get('communityId', null) == null ||
+                       isCommunityMember(resource.data.communityId)
+                     ));
+
+      // Only community admins/owners may create pledges for their community
+      allow create: if isActiveUser() &&
+                    request.resource.data.creatorId == request.auth.uid &&
+                    request.resource.data.communityId != null &&
+                    isCommunityAdmin(request.resource.data.communityId);
+
+      // Creator, community admin, or app admin can update metadata.
+      // Active users with access to the pledge may increment currentMalas (bounded)
+      // or adjust participants by +-1 (never below 0).
+      allow update: if isActiveUser() &&
+                    (
+                      resource.data.creatorId == request.auth.uid ||
+                      isAppAdmin() ||
+                      (resource.data.get('communityId', null) != null &&
+                       isCommunityAdmin(resource.data.communityId)) ||
                       (
-                        resource.data.creatorId == request.auth.uid ||
                         (
-                          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['currentMalas']) &&
-                          request.resource.data.currentMalas > resource.data.currentMalas
-                        ) ||
+                          resource.data.get('isPublic', false) == true ||
+                          resource.data.get('communityId', null) == null ||
+                          isCommunityMember(resource.data.communityId)
+                        ) &&
                         (
-                          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['participants']) &&
                           (
-                            request.resource.data.participants == resource.data.participants + 1 ||
-                            request.resource.data.participants == resource.data.participants - 1
+                            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['currentMalas']) &&
+                            request.resource.data.currentMalas > resource.data.currentMalas &&
+                            request.resource.data.currentMalas <= resource.data.currentMalas + 1000
+                          ) ||
+                          (
+                            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['participants']) &&
+                            request.resource.data.participants >= 0 &&
+                            (
+                              request.resource.data.participants == resource.data.participants + 1 ||
+                              request.resource.data.participants == resource.data.participants - 1
+                            )
                           )
                         )
-                      );
-        // Creator, app admin, or community admin (for community-scoped pledges) can delete.
-        allow delete: if isAuthenticated() && (
-                        resource.data.creatorId == request.auth.uid ||
-                        isAppAdmin() ||
-                        (resource.data.communityId != null &&
-                         isCommunityAdmin(resource.data.communityId))
-                      );
+                      )
+                    );
+
+      allow delete: if isActiveUser() && (
+                      resource.data.creatorId == request.auth.uid ||
+                      isAppAdmin() ||
+                      (resource.data.get('communityId', null) != null &&
+                       isCommunityAdmin(resource.data.communityId))
+                    );
     }
 
     // --- Personal Pledges Subcollection ---
-    // Private to the owner. Used by personalPledgeService.ts.
     match /users/{userId}/pledges/{pledgeId} {
-        allow read, write: if isOwner(userId);
+      allow read: if isOwner(userId);
+      allow write: if isOwner(userId) && isNotBanned();
     }
 
-    // --- Pledge Participants (Legacy/Global) ---
+    // --- Pledge Participants ---
     match /pledge_participants/{participantId} {
-        // Read: if user is owner of the participant doc OR it's public data (for leaderboards)?
-        // Context code queries: where('userId', '==', user.uid) -> So users read their own participation.
-        allow read: if isAuthenticated() && resource.data.userId == request.auth.uid;
+      // Non-PII participation/leaderboard records; readable by authenticated users so
+      // pledge creators, community admins, and app admins can query & clean up on delete.
+      allow read: if isAuthenticated();
 
-        // Also allow reading by anyone if it's for public stats?
-        // For now, strict: only own.
+      allow create: if isActiveUser() && request.resource.data.userId == request.auth.uid;
+      allow update: if isActiveUser() && resource.data.userId == request.auth.uid;
 
-        allow create: if isAuthenticated() && request.resource.data.userId == request.auth.uid;
-        allow update: if isAuthenticated() && resource.data.userId == request.auth.uid;
-
-        // Delete: user can remove their own participation (leave pledge) OR admins can clean up
-        allow delete: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAppAdmin());
+      allow delete: if isActiveUser() && (
+                      resource.data.userId == request.auth.uid ||
+                      isAppAdmin() ||
+                      isPledgeManager(resource.data.pledgeId)
+                    );
     }
 
     // --- Community Join Requests ---
     // ID Format: communityId_userId
     match /community_join_requests/{reqId} {
-        // Read: Community admins can view pending requests for their community
-        allow read: if isAuthenticated() && isCommunityAdmin(resource.data.communityId);
+      allow read: if isAuthenticated() && (
+                    isCommunityAdmin(resource.data.communityId) ||
+                    resource.data.user.uid == request.auth.uid
+                  );
 
-        // Create: Authenticated user can submit a join request for themselves
-        allow create: if isAuthenticated() &&
-                      request.resource.data.user.uid == request.auth.uid &&
-                      request.resource.data.status == 'pending';
+      allow create: if isActiveUser() &&
+                    reqId == request.resource.data.communityId + "_" + request.auth.uid &&
+                    request.resource.data.user.uid == request.auth.uid &&
+                    request.resource.data.status == 'pending';
 
-        // Update: Community admin can approve/reject (change status)
-        allow update: if isAuthenticated() && isCommunityAdmin(resource.data.communityId);
+      // Community admin can approve/reject; user can re-request if previously rejected
+      allow update: if isActiveUser() && (
+                      isCommunityAdmin(resource.data.communityId) ||
+                      (
+                        resource.data.user.uid == request.auth.uid &&
+                        resource.data.status == 'rejected' &&
+                        request.resource.data.status == 'pending'
+                      )
+                    );
 
-        // Delete: Community admin can clean up approved/rejected requests
-        allow delete: if isAuthenticated() && isCommunityAdmin(resource.data.communityId);
+      allow delete: if isActiveUser() && (
+                      isCommunityAdmin(resource.data.communityId) ||
+                      isAppAdmin()
+                    );
+    }
+
+    // --- Donations (written exclusively by Razorpay webhook via Admin SDK) ---
+    match /donations/{donationId} {
+      allow read: if isAppAdmin() || (isAuthenticated() && resource.data.userId == request.auth.uid);
+      allow write: if false;
+    }
+
+    match /donations_pending/{orderId} {
+      allow read, write: if false;
     }
 
     // --- Admin Audit Logs ---
-    // Write-only for app admins (superadmin/admin). Read also restricted to admins.
-    // No client should ever delete audit logs.
     match /admin_logs/{logId} {
-        allow read: if isAppAdmin();
-        allow create: if isAppAdmin();
-        allow update, delete: if false;
+      allow read: if isAppAdmin();
+      allow create: if isAppAdmin();
+      allow update, delete: if false;
     }
 
     // --- Global Stats (read by admin dashboard) ---
     match /global_stats/{docId} {
-        allow read: if isAuthenticated();
-        allow write: if false; // Written only by Cloud Functions via Admin SDK
+      allow read: if isAuthenticated();
+      allow write: if false;
     }
 
     // --- App Feedback ---
-    // Any signed-in user can submit; only app admins can read or update (triage).
     match /app_feedback/{feedbackId} {
-      allow create: if isAuthenticated() && request.auth.uid == request.resource.data.uid;
+      allow create: if isActiveUser() &&
+                    request.auth.uid == request.resource.data.uid &&
+                    request.resource.data.status == 'new' &&
+                    request.resource.data.get('adminNotes', '') == '';
       allow read, update: if isAppAdmin();
     }
 
     // --- Mantra Library (curated audio player content) ---
     match /mantras/{mantraId} {
-        allow read: if true;             // Public — no auth required
-        allow write: if isAppAdmin();    // Admin only — add/delete mantras
+      allow read: if true;
+      allow write: if isAppAdmin();
     }
   }
 }

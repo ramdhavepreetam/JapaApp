@@ -65,9 +65,9 @@ export const adminService = {
         email: data.email || 'No Email',
         role: data.role || 'user',
         status: data.status || 'active',
-        plan: data.plan || 'free',
+        plan: (typeof data.plan === 'string' ? data.plan.toLowerCase() : 'free') as AdminUserView['plan'],
         stats: data.stats || { totalMalas: 0, totalMantras: 0, streakDays: 0, lastChantDate: null },
-        joinedAt: data.joinedAt || Timestamp.now(),
+        joinedAt: data.joinedAt || data.createdAt || Timestamp.now(),
         lastLoginAt: data.lastLoginAt,
       } as AdminUserView;
     });
@@ -86,9 +86,9 @@ export const adminService = {
         email: data.email || 'No Email',
         role: data.role || 'user',
         status: data.status || 'active',
-        plan: data.plan || 'free',
+        plan: (typeof data.plan === 'string' ? data.plan.toLowerCase() : 'free') as AdminUserView['plan'],
         stats: data.stats || { totalMalas: 0, totalMantras: 0, streakDays: 0, lastChantDate: null },
-        joinedAt: data.joinedAt || Timestamp.now(),
+        joinedAt: data.joinedAt || data.createdAt || Timestamp.now(),
         lastLoginAt: data.lastLoginAt,
       };
     };
@@ -254,23 +254,51 @@ export const adminService = {
 
   deleteCommunity: async (communityId: string, reason: string): Promise<void> => {
     if (!reason.trim()) throw new Error("Delete reason is required.");
-    const batch = writeBatch(db);
-    const commRef = doc(db, 'communities', communityId);
-    batch.delete(commRef);
-
     const adminId = auth.currentUser?.uid;
     if (!adminId) throw new Error("Requires authentication");
+
+    // Clean up associated community_members and community_join_requests so users
+    // don't keep referencing a deleted community.
+    const [membersSnap, requestsSnap] = await Promise.all([
+      getDocs(query(collection(db, 'community_members'), where('communityId', '==', communityId))),
+      getDocs(query(collection(db, 'community_join_requests'), where('communityId', '==', communityId))),
+    ]);
+
+    const refsToDelete = [
+      ...membersSnap.docs.map(d => d.ref),
+      ...requestsSnap.docs.map(d => d.ref),
+    ];
+
+    const BATCH_LIMIT = 498;
+    const commRef = doc(db, 'communities', communityId);
     const logRef = doc(collection(db, 'admin_logs'));
-    batch.set(logRef, {
+    const logData = {
       logId: logRef.id,
       action: 'DELETE_COMMUNITY',
       targetId: communityId,
       adminId,
       reason,
       createdAt: serverTimestamp(),
-    });
+    };
 
-    await batch.commit();
+    if (refsToDelete.length === 0) {
+      const batch = writeBatch(db);
+      batch.delete(commRef);
+      batch.set(logRef, logData);
+      await batch.commit();
+      return;
+    }
+
+    for (let i = 0; i < refsToDelete.length; i += BATCH_LIMIT) {
+      const chunk = refsToDelete.slice(i, i + BATCH_LIMIT);
+      const batch = writeBatch(db);
+      chunk.forEach(ref => batch.delete(ref));
+      if (i + BATCH_LIMIT >= refsToDelete.length) {
+        batch.delete(commRef);
+        batch.set(logRef, logData);
+      }
+      await batch.commit();
+    }
   },
 
   /**

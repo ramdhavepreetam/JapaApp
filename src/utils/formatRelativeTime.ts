@@ -14,9 +14,12 @@ export function formatRelativeTime(
   if (value == null) return 'Never';
 
   let date: Date;
-  if (typeof value === 'object' && value !== null && 'toDate' in value) {
+  if (typeof value === 'object' && value !== null && 'toDate' in value && typeof (value as any).toDate === 'function') {
     // It's a Firestore Timestamp (or duck-typed as one)
     date = (value as any).toDate();
+  } else if (typeof value === 'object' && value !== null && 'seconds' in value && typeof (value as any).seconds === 'number') {
+    // Plain serialized Timestamp from localStorage cache
+    date = new Date((value as any).seconds * 1000);
   } else if (typeof value === 'string') {
     // Parse as local midnight to keep "Today"/"Yesterday" correct in IST and other non-UTC zones
     date = new Date(value + 'T00:00:00');

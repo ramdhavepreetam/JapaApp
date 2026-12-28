@@ -18,7 +18,7 @@ i18n
     fallbackLng: 'en',
     supportedLngs: ['en', 'hi'],
     detection: {
-      order: ['localStorage'],
+      order: ['localStorage', 'navigator'],
       lookupLocalStorage: LANG_KEY,
       caches: ['localStorage'],
     },

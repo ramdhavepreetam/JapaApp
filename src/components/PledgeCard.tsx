@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Pledge } from '../types/pledge';
 import { Target, Edit2, Trash2, CheckCircle2, QrCode } from 'lucide-react';
@@ -36,22 +36,32 @@ export const PledgeCard: React.FC<PledgeCardProps> = ({
     const isPersonal = variant === 'personal';
     const [showQR, setShowQR] = useState(false);
     const [enablingQr, setEnablingQr] = useState(false);
+    const [isPublicLocal, setIsPublicLocal] = useState(Boolean(pledge.isPublic));
+
+    useEffect(() => {
+        setIsPublicLocal(Boolean(pledge.isPublic));
+    }, [pledge.isPublic]);
 
     const guestUrl = `${window.location.origin}${window.location.pathname}?pledge=${pledge.id}`;
     const progress = Math.min(100, Math.round((pledge.currentMalas / pledge.targetMalas) * 100));
     const isCompleted = pledge.currentMalas >= pledge.targetMalas;
+    const hasTopRightChip = isCompleted || (!isPersonal && (isJoined || isPublicLocal));
 
     const handleQrClick = async (e: React.MouseEvent) => {
         e.stopPropagation();
 
-        if (!pledge.isPublic) {
+        if (!isPublicLocal) {
+            if (!onEnableGuestQr) return;
             const confirmed = window.confirm('Enable guest QR for this pledge? Anyone with the QR link will be able to offer malas without signing in.');
             if (!confirmed) return;
 
             try {
                 setEnablingQr(true);
-                await onEnableGuestQr?.(pledge);
-                pledge.isPublic = true;
+                await onEnableGuestQr(pledge);
+                setIsPublicLocal(true);
+            } catch (err) {
+                console.error('Failed to enable guest QR:', err);
+                return;
             } finally {
                 setEnablingQr(false);
             }
@@ -95,7 +105,7 @@ export const PledgeCard: React.FC<PledgeCardProps> = ({
                     sx={{ position: 'absolute', top: 12, right: 12, fontWeight: 'bold', zIndex: 1 }}
                 />
             )}
-            {!isPersonal && pledge.isPublic && !isJoined && !isCompleted && (
+            {!isPersonal && isPublicLocal && !isJoined && !isCompleted && (
                 <Chip
                     label={t('pledge.publicBadge')}
                     size="small"
@@ -105,45 +115,49 @@ export const PledgeCard: React.FC<PledgeCardProps> = ({
 
             {/* Management Controls */}
             {(canManage || isPersonal) && (
-                <Box sx={{ position: 'absolute', top: 12, right: isJoined && !isPersonal ? 80 : 12, zIndex: 2, display: 'flex', gap: 1 }}>
-                    {!isPersonal && (
-                        <Tooltip title={pledge.isPublic ? t('pledge.shareQR') : 'Enable guest QR'}>
+                <Box sx={{ position: 'absolute', top: 12, right: hasTopRightChip ? 96 : 12, zIndex: 2, display: 'flex', gap: 0.5 }}>
+                    {!isPersonal && (isPublicLocal || onEnableGuestQr) && (
+                        <Tooltip title={isPublicLocal ? t('pledge.shareQR') : 'Enable guest QR'}>
                             <span>
                                 <IconButton
                                     size="small"
                                     onClick={handleQrClick}
                                     disabled={enablingQr}
-                                    sx={{ bgcolor: 'rgba(255,255,255,0.8)', '&:hover': { bgcolor: 'white' } }}
+                                    sx={{ bgcolor: 'background.paper', opacity: 0.9, '&:hover': { opacity: 1 } }}
                                 >
-                                    <QrCode size={16} color={pledge.isPublic ? '#92400E' : '#666'} />
+                                    <QrCode size={16} color={isPublicLocal ? '#92400E' : '#666'} />
                                 </IconButton>
                             </span>
                         </Tooltip>
                     )}
-                    <Tooltip title={t('pledge.editCause')}>
-                        <IconButton
-                            size="small"
-                            onClick={(e) => {
-                                e.stopPropagation();
-                                onEdit?.(pledge);
-                            }}
-                            sx={{ bgcolor: 'rgba(255,255,255,0.8)', '&:hover': { bgcolor: 'white' } }}
-                        >
-                            <Edit2 size={16} color="#666" />
-                        </IconButton>
-                    </Tooltip>
-                    <Tooltip title={t('pledge.deleteCause')}>
-                        <IconButton
-                            size="small"
-                            onClick={(e) => {
-                                e.stopPropagation();
-                                onDelete?.(pledge);
-                            }}
-                            sx={{ bgcolor: 'rgba(255,255,255,0.8)', '&:hover': { bgcolor: 'white', color: 'red' } }}
-                        >
-                            <Trash2 size={16} color="#666" />
-                        </IconButton>
-                    </Tooltip>
+                    {onEdit && (
+                        <Tooltip title={t('pledge.editCause')}>
+                            <IconButton
+                                size="small"
+                                onClick={(e) => {
+                                    e.stopPropagation();
+                                    onEdit(pledge);
+                                }}
+                                sx={{ bgcolor: 'background.paper', opacity: 0.9, '&:hover': { opacity: 1 } }}
+                            >
+                                <Edit2 size={16} color="#666" />
+                            </IconButton>
+                        </Tooltip>
+                    )}
+                    {onDelete && (
+                        <Tooltip title={t('pledge.deleteCause')}>
+                            <IconButton
+                                size="small"
+                                onClick={(e) => {
+                                    e.stopPropagation();
+                                    onDelete(pledge);
+                                }}
+                                sx={{ bgcolor: 'background.paper', opacity: 0.9, '&:hover': { opacity: 1, color: 'error.main' } }}
+                            >
+                                <Trash2 size={16} color="#666" />
+                            </IconButton>
+                        </Tooltip>
+                    )}
                 </Box>
             )}
 
@@ -176,7 +190,7 @@ export const PledgeCard: React.FC<PledgeCardProps> = ({
 
                 {/* Personal contribution */}
                 {(isPersonal || (isJoined && myContribution !== undefined)) && (
-                    <Box sx={{ mb: 2, p: 1.5, bgcolor: '#FFF7ED', borderRadius: 2, border: '1px solid', borderColor: '#FFEDD5' }}>
+                    <Box sx={{ mb: 2, p: 1.5, bgcolor: 'action.hover', borderRadius: 2, border: '1px solid', borderColor: 'divider' }}>
                         <Typography variant="subtitle2" color="primary.dark" fontWeight="bold">
                             {t('pledge.myContribution')}
                         </Typography>
@@ -263,7 +277,7 @@ export const PledgeCard: React.FC<PledgeCardProps> = ({
                 )}
 
                 {/* Community: Leave */}
-                {!isPersonal && isJoined && onLeave && !canManage && (
+                {!isPersonal && isJoined && onLeave && (
                     <Button
                         fullWidth
                         size="small"

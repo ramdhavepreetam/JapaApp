@@ -18,27 +18,28 @@ export const GuestJapaView: React.FC<GuestJapaViewProps> = ({ pledgeId }) => {
     const [loading, setLoading] = useState(true);
 
     useEffect(() => {
+        let cancelled = false;
         const load = async () => {
             try {
-                // Keep anonymous auth as a best-effort compatibility path for
-                // existing rules, but public QR pledges must also work without it.
                 if (!auth.currentUser) {
                     await signInAnonymously(auth).catch(() => undefined);
                 }
 
                 const data = await pledgeService.getPledgeById(pledgeId);
+                if (cancelled) return;
                 if (!data || !data.isPublic) {
                     setLoadError(t('guest.notFound'));
                 } else {
                     setPledge(data);
                 }
             } catch {
-                setLoadError(t('guest.errorLoad'));
+                if (!cancelled) setLoadError(t('guest.errorLoad'));
             } finally {
-                setLoading(false);
+                if (!cancelled) setLoading(false);
             }
         };
         load();
+        return () => { cancelled = true; };
     }, [pledgeId, t]);
 
     if (loading) {
@@ -125,13 +126,15 @@ const styles = {
         py: 4,
     },
     page: {
+        minHeight: '100dvh',
         height: '100dvh',
         width: '100%',
         bgcolor: '#FFFBEB',
         color: 'text.primary',
         display: 'flex',
         flexDirection: 'column' as const,
-        overflow: 'hidden',
+        overflowY: 'auto' as const,
+        overflowX: 'hidden' as const,
     },
     pledgeSummary: {
         m: 2,
@@ -144,6 +147,5 @@ const styles = {
     counterWrap: {
         flex: 1,
         minHeight: 0,
-        overflow: 'hidden',
     },
 };

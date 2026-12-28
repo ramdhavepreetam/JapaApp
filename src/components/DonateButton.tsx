@@ -16,6 +16,7 @@ export const DonateButton: React.FC<DonateButtonProps> = ({ variant = 'contained
   const [amount, setAmount] = useState<number>(108); // Default to sacred number
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [success, setSuccess] = useState(false);
 
   const predefinedAmounts = [51, 108, 1008];
 
@@ -25,25 +26,28 @@ export const DonateButton: React.FC<DonateButtonProps> = ({ variant = 'contained
       return;
     }
 
-    if (amount <= 0) {
-      setError('Please enter a valid amount.');
+    if (!Number.isFinite(amount) || amount < 1 || amount > 500000) {
+      setError('Please enter a valid amount between ₹1 and ₹5,00,000.');
       return;
     }
 
     setLoading(true);
     setError(null);
+    setSuccess(false);
 
     try {
       await donationService.createOrder({
-        amount: amount * 100, // Convert to paise
+        amount: Math.round(amount * 100), // Convert to integer paise
         onSuccess: () => {
           setLoading(false);
-          setOpen(false);
-          console.log('Donation successful!');
+          setSuccess(true);
+        },
+        onDismiss: () => {
+          setLoading(false);
         },
         onError: (err: any) => {
           setLoading(false);
-          setError(err.description || 'Payment failed. Please try again.');
+          setError(err?.description || err?.message || 'Payment failed. Please try again.');
         }
       });
     } catch (err: any) {
@@ -71,10 +75,11 @@ export const DonateButton: React.FC<DonateButtonProps> = ({ variant = 'contained
 
       <Dialog open={open} onClose={() => !loading && setOpen(false)} maxWidth="sm" fullWidth>
         <DialogTitle sx={{ textAlign: 'center', fontWeight: 'bold', color: 'warning.main' }}>
-          Support JapaApp
+          Support DoJapa
         </DialogTitle>
         <DialogContent>
           {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
+          {success && <Alert severity="success" sx={{ mb: 2 }}>Thank you for your generous contribution! 🙏</Alert>}
 
           <Typography variant="body1" textAlign="center" mb={3}>
             Your contribution helps keep JapaApp running and supports the development of new spiritual features.
